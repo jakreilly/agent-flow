@@ -8,7 +8,7 @@ The fleet view is for running many Claude Code chats on one PC. It shows:
 - progress and an ETA for long jobs that report done and total
 - CPU, RAM and GPU for the whole machine, per chat, and per process
 
-It only reads data. It never starts, stops or messages a chat, never changes Claude Code settings, and sends nothing off the PC.
+It only reads data. It never starts, stops, removes or messages anything (chats, processes, files or settings), and it sends nothing off the PC.
 
 ## Run it
 
@@ -70,7 +70,7 @@ node tools/heavy-queue.mjs run --chat "<chat title or local_ id>" --kind "next b
 node tools/heavy-queue.mjs status
 ```
 
-`run` waits for a slot, runs the command, and frees the slot when the command ends. While the fleet server runs, heavy jobs it sees outside the queue also count against the limit, so a chat that skips the queue still holds a slot. The fleet view marks those jobs "not queued".
+`run` waits for a slot, runs the command, and frees the slot when the command ends. The queue removes nothing it did not create: tickets of ended jobs are skipped, not deleted, and a lock left behind by a crash is reported, not removed. While the fleet server runs, heavy jobs it sees outside the queue also count against the limit, so a chat that skips the queue still holds a slot. The fleet view marks those jobs "not queued".
 
 A process counts as a heavy job when its command line matches one of `heavyPatterns`, or when a command a chat started uses more than `heavyCpuPercent` of the whole CPU for two samples in a row.
 

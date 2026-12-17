@@ -11,8 +11,12 @@
 //       parent shell) ends, or with: node heavy-queue.mjs release <id>
 //   node heavy-queue.mjs status
 //
+// It removes nothing it did not create: a job drops only its own ticket and lock.
+// Tickets whose process has ended are skipped, not deleted; "release" is for
+// your own ticket only.
+//
 // Tickets live in HEAVY_QUEUE_DIR (default ~/.agent-flow/heavy/tickets), one
-// JSON file each. A ticket whose process has ended is dropped. When the fleet
+// JSON file each. A ticket whose process has ended no longer counts. When the fleet
 // view answers on FLEET_URL (default http://127.0.0.1:4321), heavy jobs it sees
 // running outside the queue count against the limit too, so chats that do not
 // use the queue still hold their place.
@@ -43,9 +47,9 @@ async function withLock(fn) {
   for (let i = 0; ; i++) {
     try { fs.mkdirSync(LOCK); break } catch (e) {
       if (e.code !== 'EEXIST') throw e
-      try { if (Date.now() - fs.statSync(LOCK).mtimeMs > 15000) fs.rmdirSync(LOCK) } catch {}
       await sleep(50 + Math.random() * 100)
-      if (i > 400) fail('Could not take the queue lock for 30 s: ' + LOCK)
+      // Never removes a lock it did not take: a lock left by a crash needs the owner's approval to remove.
+      if (i > 400) fail('heavy-queue: the queue lock has been held for over 30 s: ' + LOCK + '\nIf no heavy-queue process is running, a crash left it behind. Ask the owner before removing that folder.')
     }
   }
   try { return await fn() } finally { try { fs.rmdirSync(LOCK) } catch {} }
@@ -61,7 +65,7 @@ function readTickets() {
     try { t = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { continue }
     // A waiting ticket is owned by the waiting queue process; a running one by the job.
     const owner = t.state === 'waiting' ? t.waiterPid : t.pid
-    if (!alive(owner)) { try { fs.unlinkSync(file) } catch {}; continue }
+    if (!alive(owner)) continue // its process has ended; skipped, never deleted (the owner clears old tickets)
     out.push(t)
   }
   return out.sort((a, b) => a.queuedAt - b.queuedAt)
