@@ -1,0 +1,74 @@
+/**
+ * HTTP routes for the fleet view: GET /fleet (page), GET /fleet.json (snapshot),
+ * POST /fleet/mode (switch efficient/live sampling for this server only).
+ */
+import * as http from 'http'
+import { loadConfig, type FleetConfig, type FleetMode } from './config'
+import { Sampler } from './sampler'
+import { buildSnapshot } from './snapshot'
+import { FLEET_HTML } from './page'
+
+export const MODE_INTERVAL_S: Record<FleetMode, number> = { efficient: 10, live: 3 }
+
+export interface Fleet {
+  handle(req: http.IncomingMessage, res: http.ServerResponse): boolean
+  dispose(): void
+}
+
+export function createFleet(overrides: Partial<FleetConfig> = {}): Fleet {
+  let cfg = loadConfig(overrides)
+  const sampler = new Sampler(MODE_INTERVAL_S[cfg.mode])
+  sampler.start()
+  let cache: { at: number; body: string } | undefined
+
+  function snapshot(): string {
+    // Several open pages share one snapshot per second.
+    if (cache && Date.now() - cache.at < 1000) return cache.body
+    const body = JSON.stringify(buildSnapshot(cfg, sampler.sample))
+    cache = { at: Date.now(), body }
+    return body
+  }
+
+  return {
+    handle(req, res) {
+      const url = (req.url || '/').split('?')[0]
+      if (req.method === 'GET' && (url === '/fleet' || url === '/fleet/')) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
+        res.end(FLEET_HTML)
+        return true
+      }
+      if (req.method === 'GET' && url === '/fleet.json') {
+        let body: string
+        try { body = snapshot() } catch (err) {
+          res.writeHead(500, { 'Content-Type': 'text/plain' })
+          res.end(`Fleet snapshot failed: ${(err as Error).message}`)
+          return true
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        res.end(body)
+        return true
+      }
+      if (req.method === 'POST' && url === '/fleet/mode') {
+        // Same-origin only: a page on another site must not flip the sample rate.
+        const origin = req.headers.origin
+        if (origin && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
+          res.writeHead(403); res.end('Forbidden'); return true
+        }
+        let raw = ''
+        req.on('data', c => { raw += c; if (raw.length > 1024) req.destroy() })
+        req.on('end', () => {
+          let mode: FleetMode | undefined
+          try { mode = JSON.parse(raw).mode } catch { /* */ }
+          if (mode !== 'efficient' && mode !== 'live') { res.writeHead(400); res.end('mode must be efficient or live'); return }
+          cfg = { ...cfg, mode }
+          sampler.setInterval(MODE_INTERVAL_S[mode])
+          cache = undefined
+          res.writeHead(204); res.end()
+        })
+        return true
+      }
+      return false
+    },
+    dispose() { sampler.stop() },
+  }
+}

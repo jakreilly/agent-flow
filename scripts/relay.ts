@@ -433,7 +433,7 @@ export async function createRelay(options: RelayOptions): Promise<Relay> {
     writeDiscoveryFile(hookPort, workspace)
 
     scanForActiveSessions(workspace)
-    scanInterval = setInterval(() => scanForActiveSessions(workspace), SCAN_INTERVAL_MS)
+    scanInterval = setInterval(() => scanForActiveSessions(workspace), Number(process.env.AGENT_FLOW_SCAN_MS) || SCAN_INTERVAL_MS)
 
     const resolved = (() => { try { return fs.realpathSync(workspace) } catch { return workspace } })()
     const encoded = resolved.replace(/[^a-zA-Z0-9]/g, '-')

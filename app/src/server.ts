@@ -11,6 +11,7 @@ import { createRelay } from '../../scripts/relay'
 import { createTelemetryClient } from '../../scripts/telemetry'
 import { serveStatic } from './static'
 import { isLoopbackHost } from '../../extension/src/request-guard'
+import { createFleet } from './fleet/routes'
 
 interface ServerOptions {
   port: number
@@ -30,6 +31,7 @@ export async function startServer(options: ServerOptions) {
   await telemetry.init()
 
   const relay = await createRelay({ workspace, verbose: options.verbose, telemetry })
+  const fleet = createFleet()
 
   const server = http.createServer((req, res) => {
     // Reject DNS-rebinding requests, which reach 127.0.0.1 under a foreign Host.
@@ -38,6 +40,9 @@ export async function startServer(options: ServerOptions) {
       res.end('Forbidden')
       return
     }
+
+    // Fleet view: every chat, the heavy-job queue and what uses the PC
+    if (fleet.handle(req, res)) return
 
     // SSE endpoint
     if (req.url === '/events') {
@@ -71,6 +76,7 @@ export async function startServer(options: ServerOptions) {
     if (shuttingDown) return
     shuttingDown = true
     server.close()
+    fleet.dispose()
     relay.dispose()
     void telemetry.dispose().finally(() => process.exit(0))
   }

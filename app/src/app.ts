@@ -17,8 +17,13 @@ const args = parseArgs(process.argv.slice(2))
 
 console.log('Agent Flow\n')
 
-// Ensure hooks are configured
-ensureSetup()
+// Fork default: telemetry is opt-in. Set AGENT_FLOW_TELEMETRY=true to send it.
+if (process.env.AGENT_FLOW_TELEMETRY === undefined) process.env.AGENT_FLOW_TELEMETRY = 'false'
+
+// Fork default: never edit ~/.claude/settings.json unasked. Hooks only add
+// lower latency; transcripts are watched either way. Opt in with --setup-hooks.
+if (args.setupHooks) ensureSetup()
+else console.log('Claude Code hooks: not installed by this run (pass --setup-hooks for lower latency).\n')
 
 // Start the server
 startServer({

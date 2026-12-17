@@ -1,5 +1,7 @@
 # Agent Flow
 
+> **This fork** adds a fleet view for running many Claude Code chats on one PC: every chat's state (working, waiting for you, idle) by sidebar section, the owner questions that are open, the heavy-job queue against a limit, job progress and ETA, and CPU, RAM and GPU per chat. It reads data only. Run `pnpm run fleet` and open http://127.0.0.1:4321/fleet. See [docs/FLEET.md](docs/FLEET.md). This fork also stops installing Claude Code hooks on every start (opt in with `--setup-hooks`) and turns telemetry off unless `AGENT_FLOW_TELEMETRY=true`.
+
 Real-time visualization of Claude Code and Codex agent orchestration. Watch your agents think, branch, and coordinate as they work. [Demo video here](https://www.youtube.com/watch?v=Ud6eDrFN-TA). 
 
 ![Agent Flow visualization](https://res.cloudinary.com/dxlvclh9c/image/upload/v1773924941/screenshot_e7yox3.png)
