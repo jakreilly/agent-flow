@@ -84,10 +84,10 @@ async function unqueuedRunning() {
   try {
     const ctl = new AbortController()
     const to = setTimeout(() => ctl.abort(), 3000)
-    const r = await fetch(FLEET_URL + '/fleet.json', { signal: ctl.signal })
+    const r = await fetch(FLEET_URL + '/fleet/heavy.json', { signal: ctl.signal })
     clearTimeout(to)
     const d = await r.json()
-    return (d.heavy?.running ?? []).filter(j => !j.queued).length
+    return Number(d.unqueued) || 0
   } catch { return 0 }
 }
 

@@ -71,6 +71,8 @@ details summary { cursor:pointer; color:var(--dim); font-size:12px; }
 </main>
 <script>
 const $ = id => document.getElementById(id)
+const T = new URLSearchParams(location.search).get('t')
+const withT = p => T ? p + (p.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(T) : p
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]))
 const short = id => id ? id.replace('local_', '').slice(0, 8) : ''
 const dur = ms => { if (!(ms > 0)) return ''; const m = Math.round(ms / 60000); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min' }
@@ -197,7 +199,7 @@ function render() {
 
 async function load() {
   try {
-    const r = await fetch('/fleet.json', { cache: 'no-store' })
+    const r = await fetch(withT('/fleet.json'), { cache: 'no-store' })
     data = await r.json()
     render()
   } catch (e) { $('ago').textContent = 'offline' }
@@ -205,7 +207,7 @@ async function load() {
   timer = setTimeout(load, data && data.mode === 'live' ? 3000 : 10000)
 }
 async function setMode(mode) {
-  await fetch('/fleet/mode', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) })
+  await fetch(withT('/fleet/mode'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode }) })
   load()
 }
 $('m-eff').onclick = () => setMode('efficient')

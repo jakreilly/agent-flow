@@ -48,10 +48,22 @@ export function createFleet(overrides: Partial<FleetConfig> = {}): Fleet {
         res.end(body)
         return true
       }
+      if (req.method === 'GET' && url === '/fleet/heavy.json') {
+        // Count only, for tools/heavy-queue.mjs. The caller (fleet-main) serves it without the token on 127.0.0.1 only.
+        let body: string
+        try {
+          const s = JSON.parse(snapshot())
+          const running = s.heavy.running as Array<{ queued: boolean }>
+          body = JSON.stringify({ limit: s.heavy.limit, queued: running.filter(j => j.queued).length, unqueued: running.filter(j => !j.queued).length })
+        } catch { body = JSON.stringify({ limit: cfg.heavyLimit, queued: 0, unqueued: 0 }) }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+        res.end(body)
+        return true
+      }
       if (req.method === 'POST' && url === '/fleet/mode') {
         // Same-origin only: a page on another site must not flip the sample rate.
         const origin = req.headers.origin
-        if (origin && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
+        if (origin && origin !== `http://${req.headers.host}` && origin !== `https://${req.headers.host}` && !/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/.test(origin)) {
           res.writeHead(403); res.end('Forbidden'); return true
         }
         let raw = ''

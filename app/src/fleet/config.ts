@@ -56,6 +56,14 @@ export interface FleetConfig {
   heavyCpuPercent: number
   /** Folder of test-lane claims (lane-<n>.json), one JSON file per held lane. */
   lanesDir?: string
+  /**
+   * File holding the access token. When set, every request needs ?t=<token>, and the
+   * host names in allowHosts are accepted besides 127.0.0.1 (for tailscale serve).
+   * Without it the view answers on 127.0.0.1 only.
+   */
+  tokenFile?: string
+  /** Extra Host header names to accept (only with a token), e.g. the machine's tailnet name. */
+  allowHosts?: string[]
 }
 
 export const DEFAULT_HEAVY_PATTERNS: HeavyPattern[] = [

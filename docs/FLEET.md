@@ -18,7 +18,26 @@ pnpm run fleet                     # builds app/dist/fleet.js (esbuild only) and
 node app/dist/fleet.js --port 4321 --mode efficient
 ```
 
-Open http://127.0.0.1:4321/fleet. The page is built for a phone first and also works on a wide screen. The server listens on 127.0.0.1 only. To reach it from a phone, put it behind something you already trust, such as `tailscale serve`.
+Open http://127.0.0.1:4321/fleet. The page is built for a phone first and also works on a wide screen. The server listens on 127.0.0.1 only.
+
+### Access token, logon start and phone access
+
+The view shows every chat, so before it is reachable from anywhere other than this PC, give it a token:
+
+```
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\fleet-start.ps1 -Hosts "pcname,pcname.tailnet.ts.net" -Tailnet pcname.tailnet.ts.net
+powershell -NoProfile -File tools\fleet-open.ps1 -Tailnet pcname.tailnet.ts.net
+```
+
+`fleet-start.ps1`:
+- creates `~/.secrets/fleet-view.token` once: 32 hex characters, readable only by you
+- starts the server hidden, with `--token-file` and `--hosts`
+- runs `tailscale serve --bg --https=4321`
+- does nothing if the port already answers, so it is safe to run as a logon task
+
+With a token, every request needs `?t=<token>` (403 without it), on the PC and on the tailnet. The page passes the token on to its own requests. The one exception is `/fleet/heavy.json` (counts only, for the queue helper), which answers without the token on 127.0.0.1 only.
+
+`fleet-open.ps1` opens the link with the token in the default browser, without printing the token. Send that link to a phone, or add it to the phone's Home Screen. Never paste a `?t=` link into a chat, a note or a commit.
 
 The full Agent Flow app (`npx agent-flow-app` or `node app/dist/app.js`) serves the same page at `/fleet` next to the canvas view.
 
@@ -100,7 +119,9 @@ node tools/progress-report.mjs "hash photos" 1200 4000 --unit files --chat local
   "heavyDir": "C:/Users/you/.agent-flow/heavy",
   "heavyLimit": 2,
   "heavyCpuPercent": 25,
-  "logWatches": [{ "name": "media bench", "path": "C:/path/run.log", "chat": "local_..." }]
+  "logWatches": [{ "name": "media bench", "path": "C:/path/run.log", "chat": "local_..." }],
+  "tokenFile": "C:/Users/you/.secrets/fleet-view.token",
+  "allowHosts": ["pcname.tailnet.ts.net"]
 }
 ```
 
@@ -108,4 +129,5 @@ node tools/progress-report.mjs "hash photos" 1200 4000 --unit files --chat local
 
 - The process sampler is Windows-only for now. On other systems, chats and states still show; CPU, RAM and GPU stay empty.
 - A chat started in the last few seconds may not have its CLI matched yet: the desktop app passes `--resume` only after the first turn.
+- A background job can outlive the chat CLI that started it. Such a job is credited to the chat whose transcript shows it running that exact command as a Bash call, and the view labels it "matched by command".
 - The orchestrator of a section is the chat the board names, if that chat is in the section. Otherwise it is the section's chat titled "... orchestrator" or "... master".
