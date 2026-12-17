@@ -2,13 +2,18 @@
  * HTTP routes for the fleet view: GET /fleet (page), GET /fleet.json (snapshot),
  * POST /fleet/mode (switch efficient/live sampling for this server only).
  */
+import * as fs from 'fs'
 import * as http from 'http'
+import * as path from 'path'
 import { loadConfig, type FleetConfig, type FleetMode } from './config'
 import { Sampler } from './sampler'
 import { buildSnapshot } from './snapshot'
 import { FLEET_HTML } from './page'
 
 export const MODE_INTERVAL_S: Record<FleetMode, number> = { efficient: 10, live: 3 }
+
+/** assets/ at the repo root; the bundle runs from app/dist. */
+const ASSETS_DIR = path.join(__dirname, '..', '..', 'assets')
 
 export interface Fleet {
   handle(req: http.IncomingMessage, res: http.ServerResponse): boolean
@@ -46,6 +51,18 @@ export function createFleet(overrides: Partial<FleetConfig> = {}): Fleet {
         }
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
         res.end(body)
+        return true
+      }
+      const icon = url.match(/^\/fleet\/(icon-192\.png|icon-512\.png|favicon\.ico)$/)
+      if (req.method === 'GET' && icon) {
+        // The icon carries no data; the caller serves it without the token.
+        const file = icon[1] === 'favicon.ico' ? 'fleet.ico' : 'fleet-' + icon[1]
+        const p = path.join(ASSETS_DIR, file)
+        fs.readFile(p, (err, buf) => {
+          if (err) { res.writeHead(404); res.end(); return }
+          res.writeHead(200, { 'Content-Type': file.endsWith('.ico') ? 'image/x-icon' : 'image/png', 'Cache-Control': 'max-age=86400' })
+          res.end(buf)
+        })
         return true
       }
       if (req.method === 'GET' && url === '/fleet/heavy.json') {

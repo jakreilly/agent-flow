@@ -61,6 +61,8 @@ const server = http.createServer((req, res) => {
   const u = new URL(req.url || '/', 'http://local')
   // The heavy-job count for tools/heavy-queue.mjs: numbers only, 127.0.0.1 only, no token.
   if (u.pathname === '/fleet/heavy.json' && isLoopbackHost(req.headers.host)) { fleet.handle(req, res); return }
+  // Icons carry no data: they load without the token (a Home Screen icon fetch has none).
+  if (/^\/fleet\/(icon-192\.png|icon-512\.png|favicon\.ico)$/.test(u.pathname)) { fleet.handle(req, res); return }
   if (!tokenOk(u.searchParams.get('t'))) { res.writeHead(403, { 'Content-Type': 'text/plain' }); res.end('Forbidden: open the link with its token.'); return }
   if (u.pathname === '/' || u.pathname === '') { res.writeHead(302, { Location: '/fleet' + u.search }); res.end(); return }
   if (fleet.handle(req, res)) return

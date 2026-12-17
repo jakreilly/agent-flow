@@ -1,7 +1,7 @@
 # Start the Agent Flow fleet view hidden, with a token, and serve it on the tailnet.
 # Meant for a logon task:
 #   powershell -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File tools\fleet-start.ps1
-# Idempotent: if something already answers on the port, it starts nothing.
+# Idempotent: if something already answers on 127.0.0.1:<port>, it starts nothing.
 # The token is read from (or created once in) the token file. It is never printed or logged.
 param(
   [int]$Port = 4321,
@@ -29,9 +29,10 @@ if (-not (Test-Path $TokenFile)) {
   Write-Host "Created a new token file: $TokenFile"
 }
 
-$listening = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
+# Only a listener on 127.0.0.1 counts: tailscale serve holds the same port on the tailnet address.
+$listening = Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $Port -State Listen -ErrorAction SilentlyContinue
 if ($listening) {
-  Write-Host "Port $Port already answers (pid $($listening[0].OwningProcess)); not starting a second copy."
+  Write-Host "127.0.0.1:$Port already answers (pid $($listening[0].OwningProcess)); not starting a second copy."
 } else {
   $node = (Get-Command node -ErrorAction Stop).Source
   $argsLine = "`"$app`" --port $Port --token-file `"$TokenFile`""

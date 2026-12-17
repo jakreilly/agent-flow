@@ -6,6 +6,9 @@ export const FLEET_HTML = String.raw`<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="dark">
 <title>Agent Flow: fleet</title>
+<link rel="icon" type="image/png" href="/fleet/icon-192.png">
+<link rel="apple-touch-icon" href="/fleet/icon-192.png">
+<meta name="apple-mobile-web-app-title" content="Fleet">
 <style>
 :root { --bg:#0b0d12; --card:#141821; --line:#232938; --text:#e6e9ef; --dim:#8b93a7; --ok:#3ecf8e; --work:#4ea1ff; --job:#b58cff; --wait:#ffb547; --bad:#ff5d5d; }
 * { box-sizing: border-box; }

@@ -37,7 +37,9 @@ powershell -NoProfile -File tools\fleet-open.ps1 -Tailnet pcname.tailnet.ts.net
 
 With a token, every request needs `?t=<token>` (403 without it), on the PC and on the tailnet. The page passes the token on to its own requests. The one exception is `/fleet/heavy.json` (counts only, for the queue helper), which answers without the token on 127.0.0.1 only.
 
-`fleet-open.ps1` opens the link with the token in the default browser, without printing the token. Send that link to a phone, or add it to the phone's Home Screen. Never paste a `?t=` link into a chat, a note or a commit.
+`fleet-open.ps1` opens the link with the token in the default browser, without printing the token. For a desktop shortcut with no console window, point it at `wscript.exe "<repo>\tools\open-fleet.vbs" pcname.tailnet.ts.net` and give it the icon `<repo>\assets\fleet.ico`. The script reads the token from `~/.secrets/fleet-view.token` at run time.
+
+The icon is an orchestrator node joined to three child nodes, in the view's state colours. `tools/make-fleet-icon.ps1` draws it into `assets/fleet.ico` (16 to 256 px) and `assets/fleet-icon-192.png` / `-512.png`. The page uses the PNG as its favicon and Home Screen icon. Icons load without the token; they carry no data. Send that link to a phone, or add it to the phone's Home Screen. Never paste a `?t=` link into a chat, a note or a commit.
 
 The full Agent Flow app (`npx agent-flow-app` or `node app/dist/app.js`) serves the same page at `/fleet` next to the canvas view.
 
