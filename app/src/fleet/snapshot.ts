@@ -74,7 +74,12 @@ export interface FleetSnapshot {
 /** Processes that only wrap another command; never counted as the heavy job themselves. */
 const WRAPPERS = /^(bash|sh|cmd|conhost|powershell|pwsh|grep|rg|timeout|claude|git|ssh|tail|head|cat|find|sleep|OpenConsole|WindowsTerminal)(\.exe)?$/i
 
+/** A process that only wraps another command: never counted as the heavy job itself.
+ *  The queue helper is one: its own command line carries the job's command and --kind. */
+const isWrapper = (p: ProcSample) => WRAPPERS.test(p.name) || /heavy-queue\.mjs/i.test(p.cmd)
+
 const heavySeen = new Map<number, number>() // pid -> consecutive samples above the CPU bar
+let heavySeenAt = 0 // the sample the streaks were last advanced for
 /** Jobs whose chat CLI has exited, matched to a chat by command text: "pid:start" -> chat id ('' = none found) and when it was looked up. */
 const orphanCache = new Map<string, { chat: string; at: number }>()
 
@@ -146,13 +151,13 @@ export function buildSnapshot(cfg: FleetConfig, sample: MachineSample | undefine
   }
   const jobRoots: ProcSample[] = []
   for (const p of procs) {
-    if (WRAPPERS.test(p.name) || p.isCli) continue
+    if (isWrapper(p) || p.isCli) continue
     const parent = byPid.get(p.ppid)
     if (!parent) continue
     // Walk up through wrappers; the job root is a non-wrapper whose nearest non-wrapper ancestor is the CLI.
     let up: ProcSample | undefined = parent
     let underShell = false
-    for (let i = 0; up && i < 10 && WRAPPERS.test(up.name) && !up.isCli; i++) {
+    for (let i = 0; up && i < 10 && isWrapper(up) && !up.isCli; i++) {
       if (up.isToolShell) underShell = true
       up = byPid.get(up.ppid)
     }
@@ -206,13 +211,26 @@ export function buildSnapshot(cfg: FleetConfig, sample: MachineSample | undefine
   const running: HeavyJob[] = []
   const counted = new Set<number>()
   const rootSet = new Set(jobRoots)
-  const candidates = [...jobRoots, ...procs.filter(p => !rootSet.has(p) && !WRAPPERS.test(p.name) && !p.isCli)]
+  const candidates = [...jobRoots, ...procs.filter(p => !rootSet.has(p) && !isWrapper(p) && !p.isCli)]
+  // CPU streaks advance once per sample, not once per snapshot (pages and the queue poll more often).
+  const newSample = !!sample && sample.at !== heavySeenAt
+  if (sample) heavySeenAt = sample.at
+  // A ticket belongs to a job when its pid is the job, inside it, or around it.
+  const related = (pid: number, tkPid: number) => isDescendantOrSelf(pid, tkPid, byPid) || isDescendantOrSelf(tkPid, pid, byPid)
+  const ticketOf = (pid: number) => tickets.find(tk => tk.state === 'running' && tk.pid !== undefined && related(pid, tk.pid))
+  // The job a heavy process belongs to: its ticket, else its nearest chat job root, else itself.
+  const rootOf = (p: ProcSample): ProcSample => {
+    let cur: ProcSample | undefined = p
+    for (let i = 0; cur && i < 20; i++) { if (rootSet.has(cur)) return cur; cur = byPid.get(cur.ppid) }
+    return p
+  }
+  const groups = new Map<string, HeavyJob>()
   for (const p of candidates) {
     if (counted.has(p.pid)) continue
     const hit = patterns.find(h => h.re!.test(p.cmd))
     const t = subtree(p)
     const hot = t.cpu >= cfg.heavyCpuPercent
-    heavySeen.set(p.pid, hot ? (heavySeen.get(p.pid) ?? 0) + 1 : 0)
+    if (newSample) heavySeen.set(p.pid, hot ? (heavySeen.get(p.pid) ?? 0) + 1 : 0)
     if (!hit && (heavySeen.get(p.pid) ?? 0) < 2) continue
     if (!hit && !rootSet.has(p)) continue // only chat jobs count by load; other programs show under "top"
     // Skip if an ancestor is already a heavy job.
@@ -220,14 +238,24 @@ export function buildSnapshot(cfg: FleetConfig, sample: MachineSample | undefine
     for (let i = 0; anc && i < 20; i++) { if (counted.has(anc.pid)) { nested = true; break } anc = byPid.get(anc.ppid) }
     if (nested) continue
     counted.add(p.pid)
-    const chatId = rootSet.has(p) ? chatOfJob(p) : ownerOf(p)
-    running.push({
-      key: `${p.pid}`, kind: hit?.kind ?? 'high CPU', pid: p.pid, chatId,
+    // One entry per job: workers of one job, or a launcher and its child, share a ticket or a job root.
+    const jobRoot = rootOf(p)
+    const tk = ticketOf(p.pid) ?? ticketOf(jobRoot.pid)
+    // A ticket around the job (the queue's cmd.exe) becomes the root, so the whole job rolls up under it.
+    const root = tk && tk.pid !== undefined && byPid.has(tk.pid) && isDescendantOrSelf(jobRoot.pid, tk.pid, byPid) ? byPid.get(tk.pid)! : jobRoot
+    const key = tk ? `t-${tk.id}` : `p-${root.pid}`
+    if (groups.has(key)) continue
+    const whole = root === p ? t : subtree(root)
+    const chatId = rootSet.has(root) ? chatOfJob(root) : ownerOf(root)
+    const entry: HeavyJob = {
+      key, kind: hit?.kind ?? 'high CPU', pid: root.pid, chatId,
       chatTitle: chatId ? desk.chats.find(c => c.id === chatId)?.title : undefined,
-      chatVia: chatId ? (viaOf.get(p.pid) ?? 'process') : undefined,
-      cmd: p.cmd, cpu: round(t.cpu), gpu: round(t.gpu), memMB: t.memMB, startedAt: p.startedAt ?? undefined,
-      queued: tickets.some(tk => tk.state === 'running' && tk.pid !== undefined && isDescendantOrSelf(p.pid, tk.pid, byPid)),
-    })
+      chatVia: chatId ? (viaOf.get(root.pid) ?? 'process') : undefined,
+      cmd: root.cmd || p.cmd, cpu: round(whole.cpu), gpu: round(whole.gpu), memMB: whole.memMB, startedAt: root.startedAt ?? p.startedAt ?? undefined,
+      queued: !!tk,
+    }
+    groups.set(key, entry)
+    running.push(entry)
   }
   // A job found before its parent (a venv launcher and its real python, say) is one job:
   // keep the outermost, with the child's figures rolled into it by subtree().
@@ -242,7 +270,7 @@ export function buildSnapshot(cfg: FleetConfig, sample: MachineSample | undefine
   // Running tickets whose process is not detected as heavy still hold a slot.
   for (const tk of tickets) {
     if (tk.state !== 'running') continue
-    if (running.some(r => r.queued && tk.pid !== undefined && isDescendantOrSelf(r.pid, tk.pid, byPid))) continue
+    if (groups.has(`t-${tk.id}`)) continue
     if (tk.pid !== undefined && byPid.size && !byPid.has(tk.pid)) continue // ended
     running.push({ key: `t-${tk.id}`, kind: tk.kind, pid: tk.pid ?? 0, chatTitle: tk.chat, cmd: tk.cmd, cpu: 0, gpu: 0, memMB: 0, startedAt: tk.startedAt, queued: true })
   }

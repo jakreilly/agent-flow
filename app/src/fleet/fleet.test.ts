@@ -108,3 +108,68 @@ test('a job is matched to the chat that ran it, not to one that only printed it'
   assert.equal(transcriptRanCommand(ran, cmd), true)
   assert.equal(transcriptRanCommand(printed, cmd), false)
 })
+
+// ─── Heavy-job counting (buildSnapshot) ───────────────────────────────────────
+import { buildSnapshot } from './snapshot'
+import { loadConfig } from './config'
+import type { MachineSample, ProcSample } from './sampler'
+
+function proc(pid: number, ppid: number, name: string, cmd: string, extra: Partial<ProcSample> = {}): ProcSample {
+  return { pid, ppid, name, cmd, cpu: 0, memMB: 10, gpu: 0, isCli: false, isToolShell: false, startedAt: 1, ...extra }
+}
+function sampleOf(procs: ProcSample[], at = 1000): MachineSample {
+  return { at, cores: 16, cpuTotal: 10, memUsedMB: 1, memTotalMB: 2, procs, sampleMs: 1 }
+}
+function fleetCfg(tickets: object[]) {
+  const dir = tmp()
+  fs.mkdirSync(path.join(dir, 'heavy', 'tickets'), { recursive: true })
+  tickets.forEach((t, i) => fs.writeFileSync(path.join(dir, 'heavy', 'tickets', `t${i}.json`), JSON.stringify(t)))
+  return loadConfig({ desktopDir: path.join(dir, 'desk'), projectsDir: path.join(dir, 'projects'), heavyDir: path.join(dir, 'heavy'), progressDir: path.join(dir, 'progress'), boardsDir: undefined, decisionsDir: undefined, lanesDir: undefined })
+}
+// CLI 10 -> tool shell 11 -> ...
+const base = [
+  proc(10, 1, 'claude.exe', 'claude.exe --resume=x', { isCli: true }),
+  proc(11, 10, 'bash.exe', 'bash -c "source shell-snapshots/s.sh && ..."', { isToolShell: true }),
+  proc(21, 10, 'bash.exe', 'bash -c "source shell-snapshots/s.sh && ..."', { isToolShell: true }),
+]
+
+test('a waiting queue process is not a heavy job; a queued one counts once, as queued', () => {
+  const procs = [
+    ...base,
+    // waiting: its own command line names the job
+    proc(12, 11, 'node', 'node heavy-queue.mjs run --chat A --kind preflight -- node preflight.mjs'),
+    // running through the queue: queue node 22 -> cmd.exe 23 -> node preflight 24
+    proc(22, 21, 'node', 'node heavy-queue.mjs run --chat B --kind preflight -- node preflight.mjs'),
+    proc(23, 22, 'cmd.exe', 'cmd /d /s /c "node preflight.mjs"'),
+    proc(24, 23, 'node', 'node preflight.mjs', { cpu: 40 }),
+  ]
+  const cfg = fleetCfg([{ id: 'b', chat: 'B', kind: 'preflight', cmd: 'x', state: 'running', pid: 23, queuedAt: 1 }, { id: 'a', chat: 'A', kind: 'preflight', cmd: 'x', state: 'waiting', waiterPid: 12, queuedAt: 2 }])
+  const s = buildSnapshot(cfg, sampleOf(procs))
+  assert.equal(s.heavy.running.length, 1, JSON.stringify(s.heavy.running.map(j => [j.pid, j.kind, j.queued])))
+  assert.equal(s.heavy.running[0].queued, true)
+  assert.equal(s.heavy.running[0].cpu, 40)
+})
+
+test('workers of one claimed job are one heavy job', () => {
+  const procs = [
+    ...base,
+    proc(30, 11, 'python', 'python run_job.py'), // launcher: matches no pattern
+    proc(31, 30, 'python', 'python -m insightface worker', { cpu: 10 }),
+    proc(32, 30, 'python', 'python -m insightface worker', { cpu: 10 }),
+    proc(33, 30, 'python', 'python -m insightface worker', { cpu: 10 }),
+  ]
+  const cfg = fleetCfg([{ id: 'c', chat: 'C', kind: 'face matching', cmd: 'x', state: 'running', pid: 31, queuedAt: 1 }])
+  const s = buildSnapshot(cfg, sampleOf(procs))
+  assert.equal(s.heavy.running.length, 1, JSON.stringify(s.heavy.running.map(j => [j.pid, j.kind, j.queued])))
+  assert.equal(s.heavy.running[0].queued, true)
+  assert.equal(s.heavy.running[0].cpu, 30)
+})
+
+test('a CPU streak advances once per sample, not once per snapshot', () => {
+  const procs = [...base, proc(40, 11, 'python', 'python crunch.py', { cpu: 60 })]
+  const cfg = fleetCfg([])
+  const one = sampleOf(procs, 5000)
+  buildSnapshot(cfg, one)
+  assert.equal(buildSnapshot(cfg, one).heavy.running.length, 0) // same sample read twice
+  assert.equal(buildSnapshot(cfg, sampleOf(procs, 6000)).heavy.running.length, 1) // a second hot sample
+})

@@ -24,6 +24,8 @@ export interface TranscriptState {
 
 let index = new Map<string, string>()
 let indexedAt = 0
+/** Ids looked for and not found since the last rebuild: they do not trigger another scan until the TTL ends. */
+let misses = new Set<string>()
 
 function rebuildIndex(projectsDir: string) {
   const next = new Map<string, string>()
@@ -38,6 +40,7 @@ function rebuildIndex(projectsDir: string) {
   }
   index = next
   indexedAt = Date.now()
+  misses = new Set()
 }
 
 export function findTranscript(projectsDir: string, cliIds: string[]): string | undefined {
@@ -45,8 +48,8 @@ export function findTranscript(projectsDir: string, cliIds: string[]): string | 
   let best: { p: string; m: number } | undefined
   for (const id of cliIds) {
     let p = index.get(id)
-    if (!p) { rebuildIndex(projectsDir); p = index.get(id) }
-    if (!p) continue
+    if (!p && !misses.has(id)) { rebuildIndex(projectsDir); p = index.get(id) }
+    if (!p) { misses.add(id); continue }
     try {
       const m = fs.statSync(p).mtimeMs
       if (!best || m > best.m) best = { p, m }
