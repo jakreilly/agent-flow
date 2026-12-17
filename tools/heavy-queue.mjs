@@ -5,10 +5,12 @@
 //   node heavy-queue.mjs run --chat "<chat>" --kind "next build" -- <command> [args...]
 //       Wait for a slot, run the command, give the slot back when it ends.
 //       Exits with the command's exit code.
-//   node heavy-queue.mjs claim --chat "<chat>" --kind "<kind>" [--pid <pid>]
-//       Wait for a slot and hold it for a job started some other way. Prints the
-//       ticket id. The slot frees itself when <pid> (default: the caller's
-//       parent shell) ends, or with: node heavy-queue.mjs release <id>
+//   node heavy-queue.mjs claim --chat "<chat>" --kind "<kind>" --pid <pid>
+//       Register a heavy job that is ALREADY running (started some other way) as
+//       queued. It never waits: the job is running either way, so it moves from
+//       "outside the queue" to "queued", even if that puts the count over the
+//       limit for a while. Prints the ticket id. The slot frees itself when <pid>
+//       ends, or with: node heavy-queue.mjs release <id>. Only "run" waits.
 //   node heavy-queue.mjs status
 //
 // It removes nothing it did not create: a job drops only its own ticket and lock.
@@ -160,11 +162,22 @@ if (cmd === 'run') {
   child.on('exit', (code, sig) => { drop(); process.exit(code ?? (sig ? 1 : 0)) })
   child.on('error', e => { drop(); fail('heavy-queue: could not start the command: ' + e.message) })
 } else if (cmd === 'claim') {
-  const pid = Number(o.pid) || process.ppid
-  const ticket = newTicket(o, pid)
-  await withLock(async () => writeTicket(ticket))
-  await waitForSlot(ticket)
-  console.log(ticket.id)
+  const pid = Number(o.pid)
+  if (!pid) fail('Give the running job\'s process id: heavy-queue.mjs claim --chat "<chat>" --kind "<kind>" --pid <pid>')
+  if (!alive(pid)) fail(`heavy-queue: no process ${pid} is running; nothing to claim.`)
+  const id = await withLock(async () => {
+    const all = readTickets()
+    const same = all.find(t => t.state === 'running' && t.pid === pid)
+    if (same) return same.id // already registered: claim is safe to repeat
+    const ticket = newTicket(o, pid)
+    ticket.state = 'running'
+    ticket.startedAt = Date.now()
+    writeTicket(ticket)
+    const running = all.filter(t => t.state === 'running').length + 1
+    if (running > LIMIT) console.error(`heavy-queue: registered; ${running} queued jobs now run against a limit of ${LIMIT} (new "run" jobs wait until it drops).`)
+    return ticket.id
+  })
+  console.log(id)
 } else if (cmd === 'release') {
   const id = o.rest[0]
   if (!id) fail('Give the ticket id: heavy-queue.mjs release <id>')
