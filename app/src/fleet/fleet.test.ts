@@ -173,3 +173,10 @@ test('a CPU streak advances once per sample, not once per snapshot', () => {
   assert.equal(buildSnapshot(cfg, one).heavy.running.length, 0) // same sample read twice
   assert.equal(buildSnapshot(cfg, sampleOf(procs, 6000)).heavy.running.length, 1) // a second hot sample
 })
+
+test('a ticket whose pid was reused by another program holds no slot in the view', () => {
+  const procs = [...base, proc(50, 11, 'msedge', 'msedge.exe --type=renderer', { startedAt: 9_000_000 })]
+  const cfg = fleetCfg([{ id: 'r', chat: 'R', kind: 'preflight', cmd: 'x', state: 'running', pid: 50, pidId: { start: 'old', startMs: 1_000_000, image: 'node' }, queuedAt: 1 }])
+  const s = buildSnapshot(cfg, sampleOf(procs, 7000))
+  assert.equal(s.heavy.running.length, 0, JSON.stringify(s.heavy.running))
+})

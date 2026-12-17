@@ -11,6 +11,7 @@ import type { MachineSample, ProcSample } from './sampler'
 import {
   readBoards, readDecisions, readLanes, readTickets, readProgress,
   type DecisionCard, type HeavyTicket, type LaneClaim, type Progress,
+  type ProcIdentity,
 } from './sources'
 
 export type ChatState = 'waiting' | 'working' | 'job' | 'idle' | 'closed'
@@ -207,7 +208,18 @@ export function buildSnapshot(cfg: FleetConfig, sample: MachineSample | undefine
 
   // ── Heavy jobs: by command pattern, or by sustained CPU ──
   const patterns = cfg.heavyPatterns.map(h => ({ kind: h.kind, re: safeRe(h.match) })).filter(h => h.re)
-  const tickets = readTickets(cfg.heavyDir)
+  // A ticket counts only while its process is the one it recorded: a pid reused by
+  // another program after the job ended (start time or image differs) is not the job.
+  const sameProc = (pid: number | undefined, id: ProcIdentity | null | undefined) => {
+    if (!pid) return false
+    const p = byPid.get(pid)
+    if (!sample) return true // no process list yet: cannot tell
+    if (!p) return false
+    if (id?.startMs && p.startedAt && Math.abs(p.startedAt - id.startMs) > 2000) return false
+    if (id?.image && p.name && p.name.toLowerCase().replace(/\.exe$/, '') !== id.image) return false
+    return true
+  }
+  const tickets = readTickets(cfg.heavyDir).filter(tk => tk.state === 'running' ? sameProc(tk.pid, tk.pidId) : sameProc(tk.waiterPid, tk.waiterId))
   const running: HeavyJob[] = []
   const counted = new Set<number>()
   const rootSet = new Set(jobRoots)

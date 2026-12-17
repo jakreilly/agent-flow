@@ -124,3 +124,74 @@ test('a lock that never frees ends a one-off command with a clear message', asyn
   assert.equal(r.code, 2)
   assert.match(r.stderr, /Ask the owner before removing/)
 })
+
+// ─── Process identity: a reused pid is not the ticket's process ───────────────
+import { parseWinProcs, parsePsProcs } from './heavy-queue.mjs'
+
+test('Windows Get-Process lines parse to start time and image', () => {
+  const m = parseWinProcs('85900|639000000000000000|python\r\n70284|639000000123450000|msedge\r\n1|||\r\n')
+  assert.equal(m.get(85900).image, 'python')
+  assert.equal(m.get(70284).image, 'msedge')
+  assert.notEqual(m.get(85900).start, m.get(70284).start)
+  assert.equal(m.get(70284).startMs - m.get(85900).startMs, 12345)
+})
+
+test('POSIX ps lines parse to start time and image', () => {
+  const m = parsePsProcs('  123 Wed Dec 17 14:24:01 2026 /usr/bin/node\n 4567 Thu Dec 18 09:05:59 2026 python3\n')
+  assert.equal(m.get(123).image, 'node')
+  assert.equal(m.get(123).start, 'Wed Dec 17 14:24:01 2026')
+  assert.equal(m.get(4567).image, 'python3')
+  assert.ok(m.get(4567).startMs > m.get(123).startMs)
+})
+
+function writeTicketFile(e, t) {
+  const dir = path.join(e.HEAVY_QUEUE_DIR, 'tickets')
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, t.id + '.json'), JSON.stringify(t))
+}
+
+test('claim records the job identity, and status shows it running', async () => {
+  const e = env()
+  const j = job(20000)
+  try {
+    const c = await queue(e, ['claim', '--chat', 'c', '--kind', 'k', '--pid', String(j.pid)])
+    assert.equal(c.code, 0, c.stderr)
+    const [t] = tickets(e)
+    assert.ok(t.pidId && t.pidId.start && /^node/.test(t.pidId.image), JSON.stringify(t.pidId))
+    const s = await queue(e, ['status'])
+    assert.match(s.stdout, new RegExp('running\\s+' + t.id))
+  } finally { j.kill() }
+})
+
+test('a waiting ticket whose pid now has another start time is dead and holds no place', async () => {
+  const e = env({ HEAVY_LIMIT: '1' })
+  const other = job(20000) // stands in for the program that got the old pid
+  try {
+    writeTicketFile(e, { id: 'old1', chat: 'gone', kind: 'k', cmd: 'x', state: 'waiting', waiterPid: other.pid, waiterId: { start: '1', startMs: 1, image: 'node' }, pid: other.pid, queuedAt: 1 })
+    const s = await queue(e, ['status'])
+    assert.match(s.stdout, /dead\s+old1/)
+    const r = await queue(e, ['run', '--chat', 'b', '--kind', 'k', '--', process.execPath, '-e', 'process.exit(0)'])
+    assert.equal(r.code, 0, r.stderr)
+    assert.ok(r.ms < 4000, `run waited behind a dead ticket (${r.ms} ms)`)
+  } finally { other.kill() }
+})
+
+test('a running ticket whose pid now runs another program frees its slot', async () => {
+  const e = env({ HEAVY_LIMIT: '1' })
+  const other = job(20000)
+  try {
+    writeTicketFile(e, { id: 'old2', chat: 'gone', kind: 'k', cmd: 'x', state: 'running', pid: other.pid, pidId: { start: null, image: 'msedge' }, queuedAt: 1, startedAt: 1 })
+    const r = await queue(e, ['run', '--chat', 'b', '--kind', 'k', '--', process.execPath, '-e', 'process.exit(0)'])
+    assert.equal(r.code, 0, r.stderr)
+    assert.ok(r.ms < 4000, `run waited behind a dead ticket (${r.ms} ms)`)
+  } finally { other.kill() }
+})
+
+test('an old ticket with no identity is dead when its waiter pid is no longer a node process', async () => {
+  const other = job(20000)
+  const e = env({ HEAVY_QUEUE_FAKE_PROCS: JSON.stringify({ [other.pid]: { start: 'x', image: 'msedge' } }) })
+  try {
+    writeTicketFile(e, { id: 'old3', chat: 'gone', kind: 'k', cmd: 'x', state: 'waiting', waiterPid: other.pid, pid: other.pid, queuedAt: 1 })
+    assert.match((await queue(e, ['status'])).stdout, /dead\s+old3/)
+  } finally { other.kill() }
+})

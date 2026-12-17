@@ -13,6 +13,9 @@
 //       ends, or with: node heavy-queue.mjs release <id>. Only "run" waits.
 //   node heavy-queue.mjs status
 //
+// A ticket records its processes by pid + start time + image name, so a pid reused by
+// another program after the job ended does not keep the ticket alive.
+//
 // It removes nothing it did not create: a job drops only its own ticket and lock.
 // Tickets whose process has ended are skipped, not deleted; "release" is for
 // your own ticket only.
@@ -22,11 +25,12 @@
 // view answers on FLEET_URL (default http://127.0.0.1:4321), heavy jobs it sees
 // running outside the queue count against the limit too, so chats that do not
 // use the queue still hold their place.
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
+import { pathToFileURL } from 'node:url'
 
 const DIR = process.env.HEAVY_QUEUE_DIR || path.join(os.homedir(), '.agent-flow', 'heavy')
 const TICKETS = path.join(DIR, 'tickets')
@@ -40,6 +44,93 @@ function fail(msg) { console.error(msg); process.exit(2) }
 function alive(pid) {
   if (!pid) return false
   try { process.kill(pid, 0); return true } catch (e) { return e.code === 'EPERM' }
+}
+
+// ─── Process identity ─────────────────────────────────────────────────────────
+// A pid alone is not a process: Windows and POSIX reuse pids, so a ticket whose
+// job ended can look alive when an unrelated program (a browser, say) gets the
+// same pid. A ticket records pid + start time + image name when it is made, and
+// a pid whose start time or image no longer matches counts as dead.
+
+/** Windows: lines "pid|startTicksUtc|name" from Get-Process. */
+export function parseWinProcs(text) {
+  const out = new Map()
+  for (const line of String(text).split(/\r?\n/)) {
+    const m = line.trim().match(/^(\d+)\|(\d*)\|(.*)$/)
+    if (!m) continue
+    const ticks = m[2] ? BigInt(m[2]) : null
+    out.set(Number(m[1]), {
+      start: m[2] || null,
+      startMs: ticks === null ? null : Number((ticks - 621355968000000000n) / 10000n),
+      image: m[3].trim().toLowerCase().replace(/\.exe$/, '') || null,
+    })
+  }
+  return out
+}
+
+/** POSIX: lines from `ps -o pid= -o lstart= -o comm=`, e.g. "  123 Wed Dec 17 14:24:01 2026 node". */
+export function parsePsProcs(text) {
+  const out = new Map()
+  for (const line of String(text).split(/\r?\n/)) {
+    const m = line.match(/^\s*(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/)
+    if (!m) continue
+    const start = m[2].replace(/\s+/g, ' ')
+    const ms = Date.parse(start)
+    const image = m[3].trim().split('/').pop().toLowerCase()
+    out.set(Number(m[1]), { start, startMs: Number.isFinite(ms) ? ms : null, image: image || null })
+  }
+  return out
+}
+
+const PROC_TTL_MS = 60000
+const procCache = new Map() // pid -> { at, info }  (info null = not running)
+
+/** Identity of each pid, or null when it is not running; undefined when it cannot be told (no query tool). */
+function procInfo(pids) {
+  const want = [...new Set(pids.filter(p => Number.isInteger(p) && p > 0))]
+  const out = new Map()
+  const fake = process.env.HEAVY_QUEUE_FAKE_PROCS // test hook: JSON { pid: {start, image} }
+  if (fake) {
+    const f = JSON.parse(fake)
+    for (const p of want) out.set(p, f[p] ? { startMs: null, ...f[p] } : null)
+    return out
+  }
+  const stale = want.filter(p => { const c = procCache.get(p); return !c || Date.now() - c.at > PROC_TTL_MS })
+  if (stale.length) {
+    let parsed = null
+    try {
+      if (process.platform === 'win32') {
+        const ps = `Get-Process -Id ${stale.join(',')} -ErrorAction SilentlyContinue | ForEach-Object { $s = ''; try { $s = $_.StartTime.ToUniversalTime().Ticks } catch {}; '{0}|{1}|{2}' -f $_.Id, $s, $_.ProcessName }`
+        const r = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8', windowsHide: true, timeout: 15000 })
+        if (r.status === 0 || r.stdout) parsed = parseWinProcs(r.stdout)
+      } else {
+        const r = spawnSync('ps', ['-o', 'pid=', '-o', 'lstart=', '-o', 'comm=', '-p', stale.join(',')], { encoding: 'utf8', timeout: 15000, env: { ...process.env, LC_ALL: 'C' } })
+        if (r.stdout !== undefined && !r.error) parsed = parsePsProcs(r.stdout)
+      }
+    } catch { parsed = null }
+    if (parsed) for (const p of stale) procCache.set(p, { at: Date.now(), info: parsed.get(p) ?? null })
+  }
+  for (const p of want) { const c = procCache.get(p); out.set(p, c ? c.info : undefined) }
+  return out
+}
+
+/** The identity to record for a pid now (null fields when they cannot be read). */
+function identityOf(pid) {
+  const info = procInfo([pid]).get(pid)
+  return info ? { start: info.start ?? null, startMs: info.startMs ?? null, image: info.image ?? null } : null
+}
+
+/** Whether pid is still the process recorded in id. Old tickets without id fall back to the image rule given. */
+function sameProcess(pid, id, info, legacyImage) {
+  if (!alive(pid)) return false
+  if (info === undefined) return true // no way to tell on this machine: pid alone
+  if (info === null) return false
+  if (id) {
+    if (id.start && info.start && id.start !== info.start) return false
+    if (id.image && info.image && id.image !== info.image) return false
+    return true
+  }
+  return !legacyImage || !info.image || legacyImage.test(info.image)
 }
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
@@ -81,20 +172,28 @@ async function withLockOrFail(fn) {
   try { return await withLock(fn) } catch (e) { if (e instanceof LockTimeout) fail(e.message); throw e }
 }
 
-function readTickets() {
+/** Every ticket, each marked dead when its process has ended or its pid now belongs to another process. */
+function readAllTickets() {
   fs.mkdirSync(TICKETS, { recursive: true })
-  const out = []
+  const all = []
   for (const f of fs.readdirSync(TICKETS)) {
     if (!f.endsWith('.json')) continue
-    const file = path.join(TICKETS, f)
-    let t
-    try { t = JSON.parse(fs.readFileSync(file, 'utf8')) } catch { continue }
-    // A waiting ticket is owned by the waiting queue process; a running one by the job.
-    const owner = t.state === 'waiting' ? t.waiterPid : t.pid
-    if (!alive(owner)) continue // its process has ended; skipped, never deleted (the owner clears old tickets)
-    out.push(t)
+    try { all.push(JSON.parse(fs.readFileSync(path.join(TICKETS, f), 'utf8'))) } catch { continue }
   }
-  return out.sort((a, b) => a.queuedAt - b.queuedAt)
+  // A waiting ticket is owned by its waiting queue process (a node process); a running one by its job.
+  const owners = all.map(t => (t.state === 'waiting' ? t.waiterPid : t.pid))
+  const infos = procInfo(owners.filter(p => alive(p)))
+  for (let i = 0; i < all.length; i++) {
+    const t = all[i], pid = owners[i]
+    const id = t.state === 'waiting' ? t.waiterId : t.pidId
+    t.dead = !sameProcess(pid, id, infos.get(pid), t.state === 'waiting' ? /^node/ : null)
+  }
+  return all.sort((a, b) => a.queuedAt - b.queuedAt)
+}
+
+/** Live tickets only. Dead ones are skipped, never deleted (the owner clears old tickets). */
+function readTickets() {
+  return readAllTickets().filter(t => !t.dead)
 }
 
 function writeTicket(t) {
@@ -172,11 +271,12 @@ function newTicket(o, pid) {
   return {
     id: crypto.randomUUID().slice(0, 8), chat: o.chat, kind: o.kind || 'heavy job',
     cmd: (o.rest.join(' ') || o.kind || '').slice(0, 300), state: 'waiting',
-    waiterPid: process.pid, pid, queuedAt: Date.now(),
+    waiterPid: process.pid, waiterId: identityOf(process.pid), pid, queuedAt: Date.now(),
   }
 }
 
-const [cmd, ...restArgv] = process.argv.slice(2)
+const isMain = !!process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href
+const [cmd, ...restArgv] = isMain ? process.argv.slice(2) : ['__imported']
 const o = args(restArgv)
 
 if (cmd === 'run') {
@@ -194,6 +294,7 @@ if (cmd === 'run') {
     ? spawn(o.rest.map(quote).join(' '), { stdio: 'inherit', shell: true })
     : spawn(o.rest[0], o.rest.slice(1), { stdio: 'inherit' })
   ticket.pid = child.pid
+  ticket.pidId = identityOf(child.pid)
   writeTicket(ticket)
   child.on('exit', (code, sig) => { drop(); process.exit(code ?? (sig ? 1 : 0)) })
   child.on('error', e => { drop(); fail('heavy-queue: could not start the command: ' + e.message) })
@@ -206,6 +307,7 @@ if (cmd === 'run') {
     const same = all.find(t => t.state === 'running' && t.pid === pid)
     if (same) return same.id // already registered: claim is safe to repeat
     const ticket = newTicket(o, pid)
+    ticket.pidId = identityOf(pid)
     ticket.state = 'running'
     ticket.startedAt = Date.now()
     writeTicket(ticket)
@@ -219,10 +321,11 @@ if (cmd === 'run') {
   if (!id) fail('Give the ticket id: heavy-queue.mjs release <id>')
   try { fs.unlinkSync(path.join(TICKETS, id + '.json')); console.log('released ' + id) } catch { console.log('no ticket ' + id) }
 } else if (cmd === 'status') {
-  const all = await withLockOrFail(async () => readTickets())
+  const all = await withLockOrFail(async () => readAllTickets())
   const outside = await unqueuedRunning()
-  console.log(`limit ${LIMIT}; ${all.filter(t => t.state === 'running').length} queued job(s) running, ${outside} heavy job(s) outside the queue`)
-  for (const t of all) console.log(`${t.state.padEnd(8)} ${t.id}  ${t.kind}  ${t.chat}  ${Math.round((Date.now() - (t.startedAt || t.queuedAt)) / 60000)} min  ${t.cmd.slice(0, 80)}`)
-} else {
+  const live = all.filter(t => !t.dead)
+  console.log(`limit ${LIMIT}; ${live.filter(t => t.state === 'running').length} queued job(s) running, ${outside} heavy job(s) outside the queue`)
+  for (const t of all) console.log(`${(t.dead ? 'dead' : t.state).padEnd(8)} ${t.id}  ${t.kind}  ${t.chat}  ${Math.round((Date.now() - (t.startedAt || t.queuedAt)) / 60000)} min  ${t.cmd.slice(0, 80)}${t.dead ? '  (its process ended; it holds no slot)' : ''}`)
+} else if (cmd !== '__imported') {
   fail('Usage: heavy-queue.mjs run|claim|release|status (see the top of the file)')
 }

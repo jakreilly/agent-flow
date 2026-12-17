@@ -106,9 +106,15 @@ export interface HeavyTicket {
   cmd: string
   state: 'waiting' | 'running'
   pid?: number
+  /** Identity of the job process when the ticket was made (start time, image), to tell a reused pid apart. */
+  pidId?: ProcIdentity | null
+  waiterPid?: number
+  waiterId?: ProcIdentity | null
   queuedAt: number
   startedAt?: number
 }
+
+export interface ProcIdentity { start?: string | null; startMs?: number | null; image?: string | null }
 
 export function readTickets(dir: string): HeavyTicket[] {
   return listJson(path.join(dir, 'tickets')).map(f => readJson<HeavyTicket>(f)).filter((t): t is HeavyTicket => !!t && typeof t.id === 'string')
