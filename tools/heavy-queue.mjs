@@ -44,17 +44,41 @@ function alive(pid) {
 
 function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
 
+// On Windows, mkdir on a folder another process is removing at that moment gives
+// EPERM, and a rename or read racing another process can give EBUSY or EACCES.
+// All of these pass in milliseconds, so they mean "try again", like EEXIST.
+const TRANSIENT = new Set(['EEXIST', 'EPERM', 'EBUSY', 'EACCES'])
+const LOCK_WAIT_MS = Number(process.env.HEAVY_QUEUE_LOCK_WAIT_MS) || 30000
+
+// Test hook: HEAVY_QUEUE_FAULTS="mkdir:EPERM,rename:EBUSY" makes the next mkdir/rename
+// calls fail with those codes, in order. Unset in normal use.
+const faults = (process.env.HEAVY_QUEUE_FAULTS || '').split(',').filter(Boolean).map(s => s.split(':'))
+function maybeFault(op) {
+  const i = faults.findIndex(([o]) => o === op)
+  if (i < 0) return
+  const [, code] = faults.splice(i, 1)[0]
+  const e = new Error(`${code}: injected ${op} fault`); e.code = code; throw e
+}
+
+class LockTimeout extends Error {}
+
 async function withLock(fn) {
   fs.mkdirSync(DIR, { recursive: true })
-  for (let i = 0; ; i++) {
-    try { fs.mkdirSync(LOCK); break } catch (e) {
-      if (e.code !== 'EEXIST') throw e
-      await sleep(50 + Math.random() * 100)
+  const until = Date.now() + LOCK_WAIT_MS
+  for (;;) {
+    try { maybeFault('mkdir'); fs.mkdirSync(LOCK); break } catch (e) {
+      if (!TRANSIENT.has(e.code)) throw e
       // Never removes a lock it did not take: a lock left by a crash needs the owner's approval to remove.
-      if (i > 400) fail('heavy-queue: the queue lock has been held for over 30 s: ' + LOCK + '\nIf no heavy-queue process is running, a crash left it behind. Ask the owner before removing that folder.')
+      if (Date.now() > until) throw new LockTimeout('heavy-queue: the queue lock has been held for over ' + Math.round(LOCK_WAIT_MS / 1000) + ' s: ' + LOCK + '\nIf no heavy-queue process is running, a crash left it behind. Ask the owner before removing that folder.')
+      await sleep(50 + Math.random() * 100)
     }
   }
   try { return await fn() } finally { try { fs.rmdirSync(LOCK) } catch {} }
+}
+
+/** withLock for one-off commands: a lock that never frees ends the command with the message. */
+async function withLockOrFail(fn) {
+  try { return await withLock(fn) } catch (e) { if (e instanceof LockTimeout) fail(e.message); throw e }
 }
 
 function readTickets() {
@@ -77,7 +101,14 @@ function writeTicket(t) {
   fs.mkdirSync(TICKETS, { recursive: true })
   const file = path.join(TICKETS, t.id + '.json')
   fs.writeFileSync(file + '.tmp', JSON.stringify(t, null, 2))
-  fs.renameSync(file + '.tmp', file)
+  // A reader holding the ticket open makes the rename fail briefly on Windows.
+  for (let i = 0; ; i++) {
+    try { maybeFault('rename'); fs.renameSync(file + '.tmp', file); return } catch (e) {
+      if (!TRANSIENT.has(e.code) || i >= 50) throw e
+      const until = Date.now() + 20 + i * 10
+      while (Date.now() < until) { /* short sync back-off: writeTicket is called inside the lock */ }
+    }
+  }
 }
 
 /** Heavy jobs the fleet view sees running that hold no ticket. 0 when the view is not running. */
@@ -97,7 +128,8 @@ async function waitForSlot(ticket) {
   let said = false
   for (;;) {
     const outside = await unqueuedRunning()
-    const go = await withLock(async () => {
+    let go = false
+    try { go = await withLock(async () => {
       const all = readTickets()
       const running = all.filter(t => t.state === 'running').length
       const waiting = all.filter(t => t.state === 'waiting')
@@ -114,7 +146,11 @@ async function waitForSlot(ticket) {
         said = true
       }
       return false
-    })
+    }) } catch (e) {
+      // Keep waiting (and keep the place in the queue): never exit over a busy or racing lock.
+      if (!(e instanceof LockTimeout) && !TRANSIENT.has(e.code)) throw e
+      console.error('heavy-queue: ' + (e instanceof LockTimeout ? 'the queue lock is held for a long time' : e.code + ' on the queue folder') + '; still waiting, place kept.')
+    }
     if (go) return
     await sleep(POLL_MS)
   }
@@ -146,7 +182,7 @@ const o = args(restArgv)
 if (cmd === 'run') {
   if (!o.rest.length) fail('Give the command after --: heavy-queue.mjs run --chat "<chat>" --kind "<kind>" -- <command>')
   const ticket = newTicket(o, process.pid)
-  await withLock(async () => writeTicket(ticket))
+  await withLockOrFail(async () => writeTicket(ticket))
   const drop = () => { try { fs.unlinkSync(path.join(TICKETS, ticket.id + '.json')) } catch {} }
   process.on('SIGINT', () => { drop(); process.exit(130) })
   process.on('SIGTERM', () => { drop(); process.exit(143) })
@@ -165,7 +201,7 @@ if (cmd === 'run') {
   const pid = Number(o.pid)
   if (!pid) fail('Give the running job\'s process id: heavy-queue.mjs claim --chat "<chat>" --kind "<kind>" --pid <pid>')
   if (!alive(pid)) fail(`heavy-queue: no process ${pid} is running; nothing to claim.`)
-  const id = await withLock(async () => {
+  const id = await withLockOrFail(async () => {
     const all = readTickets()
     const same = all.find(t => t.state === 'running' && t.pid === pid)
     if (same) return same.id // already registered: claim is safe to repeat
@@ -183,7 +219,7 @@ if (cmd === 'run') {
   if (!id) fail('Give the ticket id: heavy-queue.mjs release <id>')
   try { fs.unlinkSync(path.join(TICKETS, id + '.json')); console.log('released ' + id) } catch { console.log('no ticket ' + id) }
 } else if (cmd === 'status') {
-  const all = await withLock(async () => readTickets())
+  const all = await withLockOrFail(async () => readTickets())
   const outside = await unqueuedRunning()
   console.log(`limit ${LIMIT}; ${all.filter(t => t.state === 'running').length} queued job(s) running, ${outside} heavy job(s) outside the queue`)
   for (const t of all) console.log(`${t.state.padEnd(8)} ${t.id}  ${t.kind}  ${t.chat}  ${Math.round((Date.now() - (t.startedAt || t.queuedAt)) / 60000)} min  ${t.cmd.slice(0, 80)}`)

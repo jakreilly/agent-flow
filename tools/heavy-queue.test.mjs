@@ -85,3 +85,42 @@ test('run waits behind a claimed job and starts when it ends', async () => {
   assert.match(r.stderr, /waiting for a slot/)
   assert.ok(r.ms >= 2000, `run did not wait (${r.ms} ms)`)
 })
+
+test('a busy or racing lock folder (EPERM, EBUSY, EACCES) is retried, not fatal', async () => {
+  const e = env({ HEAVY_QUEUE_FAULTS: 'mkdir:EPERM,mkdir:EPERM,mkdir:EBUSY,mkdir:EACCES,mkdir:EPERM,rename:EBUSY,rename:EPERM' })
+  const r = await queue(e, ['run', '--chat', 'c', '--kind', 'k', '--', process.execPath, '-e', 'process.exit(0)'])
+  assert.equal(r.code, 0, r.stderr)
+  assert.equal(fs.existsSync(path.join(e.HEAVY_QUEUE_DIR, 'lock')), false)
+})
+
+test('claim survives a racing ticket rename', async () => {
+  const e = env({ HEAVY_QUEUE_FAULTS: 'rename:EBUSY,rename:EACCES' })
+  const j = job(20000)
+  try {
+    const r = await queue(e, ['claim', '--chat', 'c', '--kind', 'k', '--pid', String(j.pid)])
+    assert.equal(r.code, 0, r.stderr)
+    assert.equal(tickets(e)[0].state, 'running')
+  } finally { j.kill() }
+})
+
+test('eight jobs racing for one slot all run, one at a time', async () => {
+  const e = env({ HEAVY_LIMIT: '1' })
+  const marks = path.join(e.HEAVY_QUEUE_DIR, 'marks.log')
+  // Each job notes its start and end; with one slot no two may overlap.
+  const body = `const fs=require('fs');fs.appendFileSync(${JSON.stringify(marks)},'s\\n');setTimeout(()=>{fs.appendFileSync(${JSON.stringify(marks)},'e\\n')},150)`
+  const runs = await Promise.all(Array.from({ length: 8 }, (_, i) =>
+    queue({ ...e }, ['run', '--chat', 'c' + i, '--kind', 'k', '--', process.execPath, '-e', body])))
+  for (const r of runs) assert.equal(r.code, 0, r.stderr)
+  const seq = fs.readFileSync(marks, 'utf8').trim().split('\n')
+  assert.equal(seq.length, 16)
+  for (let i = 0; i < seq.length; i += 2) assert.deepEqual(seq.slice(i, i + 2), ['s', 'e'])
+  assert.equal(fs.existsSync(path.join(e.HEAVY_QUEUE_DIR, 'lock')), false)
+})
+
+test('a lock that never frees ends a one-off command with a clear message', async () => {
+  const e = env({ HEAVY_QUEUE_LOCK_WAIT_MS: '600' })
+  fs.mkdirSync(path.join(e.HEAVY_QUEUE_DIR, 'lock'), { recursive: true }) // this test's own folder
+  const r = await queue(e, ['status'])
+  assert.equal(r.code, 2)
+  assert.match(r.stderr, /Ask the owner before removing/)
+})
