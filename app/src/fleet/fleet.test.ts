@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import * as fs from 'fs'
 import * as os from 'os'
 import * as path from 'path'
-import { readTranscript } from './transcript'
+import { readTranscript, transcriptRanCommand } from './transcript'
 import { readBoards, readDecisions, readProgress } from './sources'
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'fleet-test-'))
@@ -98,4 +98,13 @@ test('log tails give done of total', () => {
   const [p] = readProgress(path.join(dir, 'none'), [{ name: 'run', path: log }])
   assert.equal(p.done, 1300)
   assert.equal(p.total, 4000)
+})
+
+test('a job is matched to the chat that ran it, not to one that only printed it', () => {
+  const dir = tmp()
+  const cmd = '-I -u tools/bench/run_all.py --root C:/x run --cap 50'
+  const ran = transcript(dir, [{ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'b', name: 'Bash', input: { command: 'cd repo && python ' + cmd, run_in_background: true } }] } }])
+  const printed = transcript(dir, [result('b'), { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'c', content: 'python.exe ' + cmd }] } }])
+  assert.equal(transcriptRanCommand(ran, cmd), true)
+  assert.equal(transcriptRanCommand(printed, cmd), false)
 })

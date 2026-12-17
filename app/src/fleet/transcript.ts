@@ -130,3 +130,39 @@ export function readTranscript(file: string | undefined): TranscriptState {
   cache.set(file, { mtimeMs, state })
   return state
 }
+
+
+const SEARCH_BYTES = 8 * 1024 * 1024
+
+/**
+ * True when the chat itself ran a Bash command containing the text, in the last
+ * SEARCH_BYTES of its transcript. Mentions in tool output (a process listing,
+ * say) do not count.
+ */
+export function transcriptRanCommand(file: string, text: string): boolean {
+  const needle = Buffer.from(JSON.stringify(text).slice(1, -1))
+  const fd = fs.openSync(file, 'r')
+  let buf: Buffer
+  try {
+    const size = fs.fstatSync(fd).size
+    const start = Math.max(0, size - SEARCH_BYTES)
+    buf = Buffer.alloc(size - start)
+    fs.readSync(fd, buf, 0, buf.length, start)
+  } finally { fs.closeSync(fd) }
+  let at = buf.indexOf(needle)
+  while (at >= 0) {
+    const from = buf.lastIndexOf(10, at) + 1
+    let to = buf.indexOf(10, at)
+    if (to < 0) to = buf.length
+    try {
+      const e = JSON.parse(buf.subarray(from, to).toString('utf8'))
+      if (e?.type === 'assistant' && Array.isArray(e.message?.content)) {
+        for (const b of e.message.content) {
+          if (b?.type === 'tool_use' && typeof b.input?.command === 'string' && b.input.command.includes(text)) return true
+        }
+      }
+    } catch { /* cut line at the start of the window */ }
+    at = buf.indexOf(needle, to)
+  }
+  return false
+}

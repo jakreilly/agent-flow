@@ -6,7 +6,7 @@
 import * as fs from 'fs'
 import type { FleetConfig } from './config'
 import { readDesktop } from './desktop'
-import { findTranscript, readTranscript } from './transcript'
+import { findTranscript, readTranscript, transcriptRanCommand } from './transcript'
 import type { MachineSample, ProcSample } from './sampler'
 import {
   readBoards, readDecisions, readLanes, readTickets, readProgress,
@@ -15,7 +15,7 @@ import {
 
 export type ChatState = 'waiting' | 'working' | 'job' | 'idle' | 'closed'
 
-export interface ChatJob { pid: number; name: string; cmd: string; cpu: number; gpu: number; memMB: number; startedAt?: number }
+export interface ChatJob { pid: number; name: string; cmd: string; cpu: number; gpu: number; memMB: number; startedAt?: number; via?: 'process' | 'command' }
 
 export interface FleetChat {
   id: string
@@ -47,6 +47,8 @@ export interface HeavyJob {
   pid: number
   chatId?: string
   chatTitle?: string
+  /** How the chat was found: its process tree, or (when the chat's CLI has since exited) its transcript holding this exact command. */
+  chatVia?: 'process' | 'command'
   cmd: string
   cpu: number
   gpu: number
@@ -73,6 +75,15 @@ export interface FleetSnapshot {
 const WRAPPERS = /^(bash|sh|cmd|conhost|powershell|pwsh|grep|rg|timeout|claude|git|ssh|tail|head|cat|find|sleep|OpenConsole|WindowsTerminal)(\.exe)?$/i
 
 const heavySeen = new Map<number, number>() // pid -> consecutive samples above the CPU bar
+/** Jobs whose chat CLI has exited, matched to a chat by command text: "pid:start" -> chat id ('' = none found) and when it was looked up. */
+const orphanCache = new Map<string, { chat: string; at: number }>()
+
+/** The distinctive part of a command line: the arguments after the program, up to the first backslash or quote. */
+function commandNeedle(cmd: string): string | undefined {
+  const m = cmd.match(/^\s*(?:"[^"]+"|\S+)\s+(.*)$/)
+  const args = (m?.[1] ?? '').split(/[\\"]/)[0].trim().slice(0, 100)
+  return args.length >= 20 ? args : undefined
+}
 
 export function buildSnapshot(cfg: FleetConfig, sample: MachineSample | undefined): FleetSnapshot {
   const notes: string[] = []
@@ -145,13 +156,48 @@ export function buildSnapshot(cfg: FleetConfig, sample: MachineSample | undefine
       if (up.isToolShell) underShell = true
       up = byPid.get(up.ppid)
     }
-    if (underShell && up?.isCli) jobRoots.push(p)
+    // up === undefined: the shell outlived the chat CLI that started it (the job still runs).
+    if (underShell && (up?.isCli || up === undefined)) jobRoots.push(p)
+  }
+  // A job whose chat CLI has exited: find the chat whose transcript holds the same command.
+  const transcriptOf = new Map<string, string | undefined>()
+  const orphanChatOf = (p: ProcSample): string | undefined => {
+    const key = `${p.pid}:${p.startedAt ?? 0}`
+    const hit = orphanCache.get(key)
+    if (hit && (hit.chat || Date.now() - hit.at < 5 * 60_000)) return hit.chat || undefined
+    const needle = commandNeedle(p.cmd)
+    let found = ''
+    if (needle) {
+      for (const c of desk.chats) {
+        if (!transcriptOf.has(c.id)) transcriptOf.set(c.id, findTranscript(cfg.projectsDir, c.cliSessionIds))
+        const file = transcriptOf.get(c.id)
+        if (!file) continue
+        try {
+          // Only a chat active since the job started can have run it.
+          if (p.startedAt && fs.statSync(file).mtimeMs < p.startedAt) continue
+          if (transcriptRanCommand(file, needle)) { found = c.id; break }
+        } catch { /* gone */ }
+      }
+    }
+    orphanCache.set(key, { chat: found, at: Date.now() })
+    return found || undefined
+  }
+  const viaOf = new Map<number, 'process' | 'command'>()
+  const chatOfJob = (p: ProcSample): string | undefined => {
+    const byTree = ownerOf(p)
+    if (byTree) { viaOf.set(p.pid, 'process'); return byTree }
+    const byText = orphanChatOf(p)
+    if (byText) viaOf.set(p.pid, 'command')
+    return byText
   }
   for (const r of jobRoots) {
-    const chat = ownerOf(r)
+    const chat = chatOfJob(r)
     if (!chat) continue
     const t = subtree(r)
-    usage.get(chat)?.jobs.push({ pid: r.pid, name: r.name, cmd: r.cmd, cpu: round(t.cpu), gpu: round(t.gpu), memMB: t.memMB, startedAt: r.startedAt ?? undefined })
+    const u = usage.get(chat) ?? { cpu: 0, memMB: 0, gpu: 0, jobs: [] }
+    if (viaOf.get(r.pid) === 'command') { u.cpu += t.cpu; u.memMB += t.memMB; u.gpu += t.gpu } // not counted through the tree
+    u.jobs.push({ pid: r.pid, name: r.name, cmd: r.cmd, cpu: round(t.cpu), gpu: round(t.gpu), memMB: t.memMB, startedAt: r.startedAt ?? undefined, via: viaOf.get(r.pid) })
+    usage.set(chat, u)
   }
 
   // ── Heavy jobs: by command pattern, or by sustained CPU ──
@@ -174,10 +220,11 @@ export function buildSnapshot(cfg: FleetConfig, sample: MachineSample | undefine
     for (let i = 0; anc && i < 20; i++) { if (counted.has(anc.pid)) { nested = true; break } anc = byPid.get(anc.ppid) }
     if (nested) continue
     counted.add(p.pid)
-    const chatId = ownerOf(p)
+    const chatId = rootSet.has(p) ? chatOfJob(p) : ownerOf(p)
     running.push({
       key: `${p.pid}`, kind: hit?.kind ?? 'high CPU', pid: p.pid, chatId,
       chatTitle: chatId ? desk.chats.find(c => c.id === chatId)?.title : undefined,
+      chatVia: chatId ? (viaOf.get(p.pid) ?? 'process') : undefined,
       cmd: p.cmd, cpu: round(t.cpu), gpu: round(t.gpu), memMB: t.memMB, startedAt: p.startedAt ?? undefined,
       queued: tickets.some(tk => tk.state === 'running' && tk.pid !== undefined && isDescendantOrSelf(p.pid, tk.pid, byPid)),
     })

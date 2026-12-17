@@ -124,7 +124,7 @@ function render() {
   if (!run.length) h += '<div class="empty">No heavy job is running.</div>'
   for (const j of run) {
     h += '<div class="row"><div class="dot s-job"></div><div><div class="title">' + esc(j.kind) + (j.queued ? ' <span class="tag">queued</span>' : ' <span class="tag warn">not queued</span>') + '</div><div class="sub">' +
-      esc(j.chatTitle || 'no chat') + (j.startedAt ? ' · running ' + dur(Date.now() - j.startedAt) : '') + '</div><div class="sub"><code>' + esc(j.cmd.slice(0, 140)) + '</code></div></div>' +
+      esc(j.chatTitle || 'chat not found') + (j.chatVia === 'command' ? ' <span class="tag" title="The chat CLI that started it has exited; matched by the command in the chat transcript">matched by command</span>' : '') + (j.startedAt ? ' · running ' + dur(Date.now() - j.startedAt) : '') + '</div><div class="sub"><code>' + esc(j.cmd.slice(0, 140)) + '</code></div></div>' +
       '<div class="num"><b>' + j.cpu + '%</b> CPU<br>' + (j.gpu ? '<b>' + j.gpu + '%</b> GPU<br>' : '') + (j.memMB / 1024).toFixed(1) + ' GB</div></div>'
   }
   if (d.heavy.waiting.length) {
