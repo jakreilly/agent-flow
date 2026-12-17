@@ -180,3 +180,10 @@ test('a ticket whose pid was reused by another program holds no slot in the view
   const s = buildSnapshot(cfg, sampleOf(procs, 7000))
   assert.equal(s.heavy.running.length, 0, JSON.stringify(s.heavy.running))
 })
+
+test('the view shows the queue hold', () => {
+  const cfg = fleetCfg([])
+  fs.writeFileSync(path.join(cfg.heavyDir, 'hold.json'), JSON.stringify({ reason: 'owner pause', at: '2026-12-17T20:00:00.000Z' }))
+  const s = buildSnapshot(cfg, sampleOf(base, 8000))
+  assert.equal(s.heavy.hold?.reason, 'owner pause')
+})

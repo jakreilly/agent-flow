@@ -71,7 +71,10 @@ export function createFleet(overrides: Partial<FleetConfig> = {}): Fleet {
         try {
           const s = JSON.parse(snapshot())
           const running = s.heavy.running as Array<{ queued: boolean }>
-          body = JSON.stringify({ limit: s.heavy.limit, queued: running.filter(j => j.queued).length, unqueued: running.filter(j => !j.queued).length })
+          const unqueued = running.filter(j => !j.queued).length
+          // While the queue is on hold, report it full in "unqueued" so every queue
+          // version (older waiters read only that field) keeps waiting.
+          body = JSON.stringify({ limit: s.heavy.limit, queued: running.filter(j => j.queued).length, unqueued: s.heavy.hold ? 1000 : unqueued, unqueuedActual: unqueued, hold: s.heavy.hold ?? null })
         } catch { body = JSON.stringify({ limit: cfg.heavyLimit, queued: 0, unqueued: 0 }) }
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
         res.end(body)

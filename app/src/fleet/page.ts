@@ -122,7 +122,9 @@ function render() {
 
   // Heavy jobs
   const run = d.heavy.running, lim = d.heavy.limit
-  h = '<h2><span>Heavy jobs</span><span>' + run.length + ' / ' + lim + ' running</span></h2><div class="slots">'
+  h = '<h2><span>Heavy jobs</span><span>' + run.length + ' / ' + lim + ' running</span></h2>' +
+    (d.heavy.hold ? '<div class="q" style="border-color:var(--wait)"><b>Queue on hold</b>' + (d.heavy.hold.at ? ' since ' + clock(Date.parse(d.heavy.hold.at)) : '') + ': ' + esc(d.heavy.hold.reason || '') + '. Running jobs go on; no waiting job starts until it is resumed.</div>' : '') +
+    '<div class="slots">'
   for (let i = 0; i < Math.max(lim, run.length); i++) h += '<div class="slot' + (i < run.length ? (i >= lim ? ' over' : ' on') : '') + '"></div>'
   h += '</div>'
   if (run.length > lim) h += '<div class="q" style="border-color:var(--bad)">Over the limit of ' + lim + ' heavy jobs at once.</div>'

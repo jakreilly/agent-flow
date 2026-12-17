@@ -195,3 +195,23 @@ test('an old ticket with no identity is dead when its waiter pid is no longer a 
     assert.match((await queue(e, ['status'])).stdout, /dead\s+old3/)
   } finally { other.kill() }
 })
+
+// ─── Hold ─────────────────────────────────────────────────────────────────────
+test('during a hold, run waits even with free slots, and starts after resume', async () => {
+  const e = env({ HEAVY_LIMIT: '2' })
+  const marks = path.join(e.HEAVY_QUEUE_DIR, 'ran.txt')
+  const h = await queue(e, ['hold', '--reason', 'owner pause test'])
+  assert.equal(h.code, 0, h.stderr)
+  const st = await queue(e, ['status'])
+  assert.match(st.stdout.split('\n')[0], /^HOLD since .*owner pause test/)
+  const p = queue(e, ['run', '--chat', 'c', '--kind', 'k', '--', process.execPath, '-e', `require('fs').writeFileSync(${JSON.stringify(marks)}, 'x')`])
+  await new Promise(r => setTimeout(r, 6000))
+  assert.equal(fs.existsSync(marks), false, 'the job started during the hold')
+  assert.equal(tickets(e).filter(t => t.state === 'waiting').length, 1) // place kept
+  const res = await queue(e, ['resume'])
+  assert.match(res.stdout, /resumed/)
+  const r = await p
+  assert.equal(r.code, 0, r.stderr)
+  assert.equal(fs.existsSync(marks), true)
+  assert.match((await queue(e, ['resume'])).stdout, /not on hold/)
+})

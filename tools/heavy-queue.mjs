@@ -12,6 +12,8 @@
 //       limit for a while. Prints the ticket id. The slot frees itself when <pid>
 //       ends, or with: node heavy-queue.mjs release <id>. Only "run" waits.
 //   node heavy-queue.mjs status
+//   node heavy-queue.mjs hold --reason "<text>"   no waiting job starts until resume
+//   node heavy-queue.mjs resume                    clears the hold
 //
 // A ticket records its processes by pid + start time + image name, so a pid reused by
 // another program after the job ended does not keep the ticket alive.
@@ -35,6 +37,7 @@ import { pathToFileURL } from 'node:url'
 const DIR = process.env.HEAVY_QUEUE_DIR || path.join(os.homedir(), '.agent-flow', 'heavy')
 const TICKETS = path.join(DIR, 'tickets')
 const LOCK = path.join(DIR, 'lock')
+const HOLD = path.join(DIR, 'hold.json')
 const LIMIT = Number(process.env.HEAVY_LIMIT) || 2
 const FLEET_URL = process.env.FLEET_URL ?? 'http://127.0.0.1:4321'
 const POLL_MS = 5000
@@ -210,6 +213,11 @@ function writeTicket(t) {
   }
 }
 
+/** The hold flag, or null: while it is set no waiting job starts, even with a free slot. */
+function readHold() {
+  try { return JSON.parse(fs.readFileSync(HOLD, 'utf8')) } catch { return null }
+}
+
 /** Heavy jobs the fleet view sees running that hold no ticket. 0 when the view is not running. */
 async function unqueuedRunning() {
   if (!FLEET_URL) return 0
@@ -219,7 +227,9 @@ async function unqueuedRunning() {
     const r = await fetch(FLEET_URL + '/fleet/heavy.json', { signal: ctl.signal })
     clearTimeout(to)
     const d = await r.json()
-    return Number(d.unqueued) || 0
+    // While held, the view reports the queue as full in "unqueued" so older queue
+    // versions also wait; the real count is in "unqueuedActual".
+    return Number(d.unqueuedActual ?? d.unqueued) || 0
   } catch { return 0 }
 }
 
@@ -234,6 +244,14 @@ async function waitForSlot(ticket) {
       const waiting = all.filter(t => t.state === 'waiting')
       const place = waiting.findIndex(t => t.id === ticket.id)
       const free = LIMIT - running - outside
+      const hold = readHold()
+      if (hold) {
+        if (!said || Date.now() % 60000 < POLL_MS) {
+          console.error(`heavy-queue: the queue is on hold (${hold.reason || 'no reason given'}); waiting, place ${place + 1} of ${waiting.length} kept.`)
+          said = true
+        }
+        return false
+      }
       if (place >= 0 && place < free) {
         ticket.state = 'running'
         ticket.startedAt = Date.now()
@@ -320,12 +338,24 @@ if (cmd === 'run') {
   const id = o.rest[0]
   if (!id) fail('Give the ticket id: heavy-queue.mjs release <id>')
   try { fs.unlinkSync(path.join(TICKETS, id + '.json')); console.log('released ' + id) } catch { console.log('no ticket ' + id) }
+} else if (cmd === 'hold') {
+  const hold = { reason: o.reason || o.rest.join(' ') || 'no reason given', at: new Date().toISOString() }
+  fs.mkdirSync(DIR, { recursive: true })
+  fs.writeFileSync(HOLD + '.tmp', JSON.stringify(hold, null, 2))
+  fs.renameSync(HOLD + '.tmp', HOLD)
+  console.log(`queue on hold since ${hold.at}: ${hold.reason}. Running jobs go on; no waiting job starts until: heavy-queue.mjs resume`)
+} else if (cmd === 'resume') {
+  // Clears only the flag that "hold" wrote; no ticket is touched.
+  if (!readHold()) console.log('the queue was not on hold')
+  else { fs.unlinkSync(HOLD); console.log('queue resumed: waiting jobs start in order as slots free') }
 } else if (cmd === 'status') {
+  const hold = readHold()
+  if (hold) console.log(`HOLD since ${hold.at}: ${hold.reason} (no waiting job starts until resume)`)
   const all = await withLockOrFail(async () => readAllTickets())
   const outside = await unqueuedRunning()
   const live = all.filter(t => !t.dead)
   console.log(`limit ${LIMIT}; ${live.filter(t => t.state === 'running').length} queued job(s) running, ${outside} heavy job(s) outside the queue`)
   for (const t of all) console.log(`${(t.dead ? 'dead' : t.state).padEnd(8)} ${t.id}  ${t.kind}  ${t.chat}  ${Math.round((Date.now() - (t.startedAt || t.queuedAt)) / 60000)} min  ${t.cmd.slice(0, 80)}${t.dead ? '  (its process ended; it holds no slot)' : ''}`)
 } else if (cmd !== '__imported') {
-  fail('Usage: heavy-queue.mjs run|claim|release|status (see the top of the file)')
+  fail('Usage: heavy-queue.mjs run|claim|release|status|hold|resume (see the top of the file)')
 }

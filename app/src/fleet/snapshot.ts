@@ -4,6 +4,7 @@
  * job progress and the owner's open decisions. Read-only.
  */
 import * as fs from 'fs'
+import * as path from 'path'
 import type { FleetConfig } from './config'
 import { readDesktop } from './desktop'
 import { findTranscript, readTranscript, transcriptRanCommand } from './transcript'
@@ -65,7 +66,7 @@ export interface FleetSnapshot {
   machine?: Omit<MachineSample, 'procs'> & { procCount: number }
   sections: Array<{ id: string; name: string; orchestratorId?: string; board?: string; boardDecisions: number }>
   chats: FleetChat[]
-  heavy: { limit: number; running: HeavyJob[]; waiting: HeavyTicket[]; lanes: LaneClaim[] }
+  heavy: { limit: number; running: HeavyJob[]; waiting: HeavyTicket[]; lanes: LaneClaim[]; hold?: { reason?: string; at?: string } | null }
   top: Array<{ pid: number; name: string; cpu: number; gpu: number; memMB: number; chatId?: string; chatTitle?: string; cmd: string }>
   decisions: { url?: string; open: DecisionCard[] }
   progress: Progress[]
@@ -365,10 +366,15 @@ export function buildSnapshot(cfg: FleetConfig, sample: MachineSample | undefine
   if (sample) { const { procs: list, ...rest } = sample; machine = { ...rest, procCount: list.length } }
   return {
     at: now, mode: cfg.mode, machine, sections, chats,
-    heavy: { limit: cfg.heavyLimit, running, waiting: tickets.filter(t => t.state === 'waiting').sort((a, b) => a.queuedAt - b.queuedAt), lanes: readLanes(cfg.lanesDir) },
+    heavy: { limit: cfg.heavyLimit, running, waiting: tickets.filter(t => t.state === 'waiting').sort((a, b) => a.queuedAt - b.queuedAt), lanes: readLanes(cfg.lanesDir), hold: readHold(cfg.heavyDir) },
     top, decisions: { url: cfg.decisionsUrl, open: readDecisions(cfg.decisionsDir, cfg.decisionsAnswers) },
     progress, notes,
   }
+}
+
+/** The queue's hold flag (tools/heavy-queue.mjs hold), or null. */
+function readHold(dir: string): { reason?: string; at?: string } | null {
+  try { return JSON.parse(fs.readFileSync(path.join(dir, 'hold.json'), 'utf8')) } catch { return null }
 }
 
 function round(n: number) { return Math.round(n * 10) / 10 }
