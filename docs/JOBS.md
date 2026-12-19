@@ -38,7 +38,8 @@ An SSH host needs key login and Windows PowerShell as its login shell. All shell
 | Type | Reads | Options |
 | --- | --- | --- |
 | `status-dir` | A folder of status files (see below) | `dir`, `pausedIn` |
-| `event-log` | One text log of job steps | `name`, `path`, `task`, `detail`, `countPattern`, `unit`, `pausedIn`, `silentMinutes` (45) |
+| `event-log` | One text log of job steps | `name`, `path`, `task` or `taskMatch`, `parts`, `detail`, `countPattern`, `unit`, `pausedIn`, `silentMinutes` (45) |
+| `step-log` | One text log with its own words for its steps | `name`, `path`, `taskMatch`, `words`, `gapMinutes` (20) |
 | `scheduled-tasks` | Windows tasks in the root folder: state, last run, result, next run | `include`, `exclude`, `services` (regular expressions; a service is always on and not counted as a job) |
 | `window` | A daily window, and whether its program runs | `name`, `from`, `to`, `process` |
 | `processes` | Whether programs run | `names` (without `.exe`) |
@@ -141,8 +142,20 @@ The `event-log` collector reads a text file with one step per line: `<local time
 | `FINISHED part K ...` | A part ended. The run then waits for the next part. |
 | `FINISHED ...`, `ALL DONE` | The run ended well. |
 | `FAILED ...` | The run ended with an error. |
+| `PAUSED ...` | The run is paused. It stays paused while its task does not run. |
+| `STOPPED ...` | Someone stopped the run. It shows as paused when the text says so ("pause" or "paused"), else as stopped. |
+| `RESUMED ...` | The run goes on. |
 | `TASK REMOVED` | The one-off task removed itself. |
 
 `detail` is a file pattern for the count logs of the parts. The newest file counts only if the number in its name is the part that runs now. `countPattern` is a regular expression with two groups, done and total. The default matches `1,470 of 2,000 items`.
+
+A job that is paused and resumed under another task needs two more options:
+
+- `taskMatch`: a regular expression for all its tasks, in place of `task`. The task that runs now speaks for the job, else the one that ran last.
+- `parts`: the first and last part of the whole job, for example `[1, 10]`. A resumed run then keeps the parts that were finished before it.
+
+## Step logs
+
+`step-log` reads a log that uses its own words. `words` has regular expressions for `start`, `end` and `fail`, and a list of `steps`, each with `match` and `label`. `fail` is tested first, so an end line that reports failed checks counts as failed. A step with `"gap": true` expects the task to be gone for a while, for example over a restart; after `gapMinutes` with no new line, the job shows as stopped.
 
 Use status files for new jobs. Event logs exist so that older runners show up without a change.

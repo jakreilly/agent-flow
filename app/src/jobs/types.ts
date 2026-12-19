@@ -63,6 +63,8 @@ export interface JobRow {
   chat?: string
   /** A scheduled task this row already covers, so it is not shown twice. */
   task?: string
+  /** Older tasks of the same job, covered by this row too. */
+  olderTasks?: string[]
   /** Always on (a server), not a job. */
   service?: boolean
   readAt: number

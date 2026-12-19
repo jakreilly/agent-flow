@@ -3,7 +3,7 @@
  *
  * 1. The status-file convention (docs/JOBS.md): one JSON file per job, rewritten in place.
  * 2. Event logs: one "<local time> EVENT text" line per step, as many one-off runners write:
- *    RUNNER UP parts A to B | STARTED [part K] | FINISHED [part K] ... | FAILED ... | ALL DONE | TASK REMOVED
+ *    RUNNER UP parts A to B | STARTED [part K] | PAUSED ... | STOPPED ... | RESUMED ... | FINISHED [part K] ... | FAILED ... | ALL DONE | TASK REMOVED
  */
 import type { JobRow, JobState } from './types'
 
@@ -79,15 +79,22 @@ export interface EventLog {
 }
 
 /** offsetMin: the host's UTC offset, since these lines carry the host's local time with no zone. */
-export function parseEventLog(text: string, offsetMin: number): EventLog | undefined {
-  let r: EventLog | undefined
-  let finished = new Set<number>()
-  const fresh = (): EventLog => { finished = new Set(); return { state: 'waiting', partsDone: 0, taskRemoved: false } }
+function* logLines(text: string, offsetMin: number) {
   for (const raw of text.replace(/^\uFEFF/, '').split(/\r?\n/)) {
     const m = /^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2})\s+(.*)$/.exec(raw.trim())
-    if (!m) continue
-    const at = Date.parse(m[1].replace(' ', 'T') + 'Z') - offsetMin * 60_000
-    const msg = m[2].trim()
+    if (m) yield { at: Date.parse(m[1].replace(' ', 'T') + 'Z') - offsetMin * 60_000, msg: m[2].trim() }
+  }
+}
+
+/** parts: the whole job's first and last part, so that a resumed run keeps the parts finished before it. */
+export function parseEventLog(text: string, offsetMin: number, parts?: [number, number]): EventLog | undefined {
+  let r: EventLog | undefined
+  let finished = new Set<number>()
+  const fresh = (): EventLog => {
+    if (!parts) finished = new Set()
+    return { state: 'waiting', partsDone: finished.size, partsTotal: parts && parts[1] - parts[0] + 1, taskRemoved: false }
+  }
+  for (const { at, msg } of logLines(text, offsetMin)) {
     const part = /\bpart (\d+)\b/i.exec(msg)
     const k = part ? Number(part[1]) : undefined
     const over = r && (r.state === 'done' || r.state === 'failed')
@@ -95,7 +102,7 @@ export function parseEventLog(text: string, offsetMin: number): EventLog | undef
       r = fresh()
       r.startedAt = at
       const range = /parts (\d+) to (\d+)/i.exec(msg)
-      if (range) r.partsTotal = Number(range[2]) - Number(range[1]) + 1
+      if (range && !parts) r.partsTotal = Number(range[2]) - Number(range[1]) + 1
       r.detail = 'The runner is up; no part has started yet.'
     } else if (/^TASK (NOT )?REMOVED\b/i.test(msg)) {
       r = r ?? fresh()
@@ -108,17 +115,56 @@ export function parseEventLog(text: string, offsetMin: number): EventLog | undef
       if (!r || over) { r = fresh(); r.startedAt = at }
       r.state = 'running'; r.currentPart = k; r.partStartedAt = at; r.startedAt ??= at
       r.detail = undefined
+    } else if (/^PAUSED\b/i.test(msg)) {
+      r = r ?? fresh()
+      r.state = 'paused'; r.endedAt = undefined; r.detail = msg
+    } else if (/^STOPPED\b/i.test(msg)) {
+      r = r ?? fresh()
+      r.state = /\bpaus/i.test(msg) ? 'paused' : 'stopped'; r.detail = msg
+    } else if (/^RESUMED\b/i.test(msg)) {
+      r = r ?? fresh()
+      r.state = r.currentPart === undefined ? 'waiting' : 'running'; r.endedAt = undefined; r.detail = msg
     } else if (/^FAILED\b/i.test(msg)) {
       r = r ?? fresh()
       r.state = 'failed'; r.endedAt = at; r.detail = msg
     } else if (/^(FINISHED|DONE)\b/i.test(msg)) {
       r = r ?? fresh()
       if (k === undefined) { r.state = 'done'; r.endedAt = at }
-      else { finished.add(k); r.partsDone = finished.size; r.state = 'waiting'; r.currentPart = undefined }
+      else { if (!parts || (k >= parts[0] && k <= parts[1])) finished.add(k); r.partsDone = finished.size; r.state = 'waiting'; r.currentPart = undefined }
       r.detail = msg
     } else if (r && !over) r.detail = msg
     else if (!r) { r = fresh(); r.state = 'running'; r.startedAt = at; r.detail = msg }
     r.updatedAt = at
+  }
+  return r
+}
+
+/** A log whose own words mark its steps. Each pattern is tested on the text after the time. */
+export interface StepWords {
+  start: string
+  end: string
+  fail: string
+  /** In order. gap: after this step the task is expected to be gone for a while, for example over a restart. */
+  steps: Array<{ match: string; label: string; gap?: boolean }>
+}
+
+export interface StepLog { state: JobState; step: number; detail: string; startedAt?: number; endedAt?: number; updatedAt: number }
+
+export function parseStepLog(text: string, offsetMin: number, words: StepWords): StepLog | undefined {
+  const is = (p: string, msg: string) => new RegExp(p, 'i').test(msg)
+  let r: StepLog | undefined
+  for (const { at, msg } of logLines(text, offsetMin)) {
+    if (is(words.start, msg)) r = { state: 'running', step: 0, detail: msg, startedAt: at, updatedAt: at }
+    else if (!r || !r.startedAt) r = { state: 'waiting', step: 0, detail: `Not started yet. Last line: ${msg}`, updatedAt: at }
+    else if (r.state !== 'running') continue
+    else {
+      // A failure is tested first: an end line can also carry failed checks.
+      if (is(words.fail, msg)) { r.state = 'failed'; r.endedAt = at }
+      else if (is(words.end, msg)) { r.state = 'done'; r.endedAt = at; r.step = words.steps.length }
+      else { const n = words.steps.findIndex(x => is(x.match, msg)); if (n >= r.step) r.step = n }
+      r.detail = msg
+      r.updatedAt = at
+    }
   }
   return r
 }

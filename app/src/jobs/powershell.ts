@@ -78,6 +78,7 @@ foreach ($a in $asks) {
         $d.found = Test-Path -LiteralPath $f
         if ($d.found) { $x = Tail $f 262144; $d.text = $x.text; $d.cut = $x.cut; $d.mtime = Ms (Get-Item -LiteralPath $f).LastWriteTime }
         if ($a.task) { $d.task = TaskState $a.task }
+        if ($a.taskMatch) { $d.tasks = @((Tasks).GetTasks(1) | Where-Object { $_.Name -match $a.taskMatch } | ForEach-Object { @{ name = $_.Name; state = $states[[int]$_.State]; lastRun = Ms $_.LastRunTime; nextRun = Ms $_.NextRunTime } }) }
         if ($a.detail) {
           $n = Get-ChildItem -Path (Full $a.detail) -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
           if ($n) { $x = Tail $n.FullName 8192; $d.detail = @{ name = $n.Name; text = $x.text } }

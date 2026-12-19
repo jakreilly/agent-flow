@@ -10,7 +10,7 @@ import * as path from 'path'
 import type { FleetSnapshot } from '../fleet/snapshot'
 import { addWork, nextWindowStart, RateBook, windowEnd, type QuietWindow } from './eta'
 import type { Ask } from './powershell'
-import { lastCount, parseEventLog, parseStatusJson, type RawFile } from './status-file'
+import { lastCount, parseEventLog, parseStatusJson, parseStepLog, type RawFile, type StepWords } from './status-file'
 import type { CollectorSpec, Fact, JobRow, JobState, Machine, Reading } from './types'
 
 export interface Ctx {
@@ -98,17 +98,50 @@ export function measure(row: JobRow, ctx: Ctx, opts: { segment?: string; quiet?:
   }
 }
 
+interface TaskSeen { name: string; state: string; lastRun?: number | null; nextRun?: number | null }
+
+/** One job can run under several one-off tasks: the one that runs now, else the one that ran last, speaks for it. */
+export function pickTask(list: TaskSeen[]) {
+  const ran = list.filter(t => t.lastRun).sort((a, b) => b.lastRun! - a.lastRun!)
+  const task = list.find(t => t.state === 'Running') ?? ran[0]
+  return { task, older: ran.filter(t => t !== task).map(t => t.name), next: list.filter(t => t !== task && !t.lastRun && t.state !== 'Disabled') }
+}
+
+export function stepLogRow(spec: CollectorSpec, d: any, ctx: Ctx, key: string): JobRow {
+  const words = spec.words as StepWords
+  if (!words || !s(words.start) || !s(words.end) || !s(words.fail) || !Array.isArray(words.steps)) throw new Error('step-log needs words: start, end, fail and steps.')
+  const row: JobRow = { id: `log:${key}`, name: s(spec.name) ?? 'job', kind: s(spec.kind) ?? 'job', state: 'idle', readAt: ctx.now }
+  if (!d.found) { row.detail = 'There is no status file yet.'; return row }
+  const log = parseStepLog(String(d.text ?? ''), ctx.offsetMin, words)
+  if (!log) { row.state = 'unknown'; row.detail = 'The status file has no line this view can read.'; row.updatedAt = d.mtime ?? undefined; return row }
+  const { task, older } = pickTask((d.tasks ?? []) as TaskSeen[])
+  Object.assign(row, { state: log.state, detail: log.detail, startedAt: log.startedAt, endedAt: log.endedAt, updatedAt: log.updatedAt, task: task?.name, olderTasks: older })
+  if (!log.startedAt) return row
+  const step = words.steps[log.step]
+  row.progress = { done: log.step, total: words.steps.length, unit: 'steps' }
+  if (log.state !== 'running') return row
+  row.detail = `Now: ${step?.label ?? 'start'}. Last line: ${log.detail}`
+  if (task?.state === 'Running' || !s(spec.taskMatch)) return row
+  const quietMin = Math.round((ctx.hostNow - log.updatedAt) / 60_000)
+  if (step?.gap && quietMin < (Number(spec.gapMinutes) || 20)) row.state = 'waiting'
+  else if (quietMin >= 1) { row.state = 'stopped'; row.detail = `No task of this job runs, and the log has no end line. Last line: ${log.detail}` }
+  return row
+}
+
 export function eventLogRow(spec: CollectorSpec, d: any, ctx: Ctx, key: string): JobRow {
   const row: JobRow = { id: `log:${key}`, name: s(spec.name) ?? 'job', kind: s(spec.kind) ?? 'job', state: 'idle', readAt: ctx.now }
   if (!d.found) { row.detail = 'There is no status file yet.'; return row }
-  row.task = s(spec.task)
-  const log = parseEventLog(String(d.text ?? ''), ctx.offsetMin)
+  const seen = s(spec.taskMatch) ? pickTask((d.tasks ?? []) as TaskSeen[]) : undefined
+  row.task = seen ? seen.task?.name : s(spec.task)
+  row.olderTasks = seen?.older
+  const span = Array.isArray(spec.parts) && spec.parts.length === 2 ? spec.parts.map(Number) as [number, number] : undefined
+  const log = parseEventLog(String(d.text ?? ''), ctx.offsetMin, span)
   if (!log) { row.state = 'unknown'; row.detail = 'The status file has no line this view can read.'; row.updatedAt = d.mtime ?? undefined; return row }
   Object.assign(row, { state: log.state, detail: log.detail, startedAt: log.startedAt, endedAt: log.endedAt, updatedAt: log.updatedAt })
   // With the start of the log cut off, finished parts would be counted short.
   if (log.partsTotal) row.progress = { done: log.partsDone, total: log.partsTotal, unit: 'parts' }
   else if (d.cut) row.detail = [row.detail, 'Only the end of the log was read.'].filter(Boolean).join(' ')
-  if (log.state === 'running' && d.detail) {
+  if ((log.state === 'running' || log.state === 'paused') && d.detail) {
     // The count log must belong to the part that runs now: its name carries the part number.
     const fileNo = /(\d+)\D*$/.exec(String(d.detail.name))
     const mine = log.currentPart === undefined || (fileNo && Number(fileNo[1]) === log.currentPart)
@@ -120,7 +153,12 @@ export function eventLogRow(spec: CollectorSpec, d: any, ctx: Ctx, key: string):
   if (log.state === 'running' && log.currentPart !== undefined && !row.part) row.detail = `Part ${log.currentPart} has started; it has written no count yet.`
   if (log.state === 'waiting' && log.partsDone > 0) row.detail = `Between parts. ${log.detail ?? ''}`.trim()
 
-  const t = d.task
+  const t = seen ? (seen.task ? { found: true, ...seen.task } : { found: false }) : d.task
+  if (log.state === 'paused' && t?.state !== 'Running') {
+    if (seen?.next.length) row.detail += ` Ready to go on: task "${seen.next[0].name}"` + (seen.next[0].nextRun ? `, starts at ${hm(seen.next[0].nextRun, ctx.offsetMin)}.` : '.')
+    measure(row, ctx, {})
+    return row
+  }
   if (t?.error) row.detail = [row.detail, 'Its scheduled task could not be checked.'].filter(Boolean).join(' ')
   else if (t) {
     const live = log.state === 'running' || log.state === 'waiting'
@@ -254,13 +292,21 @@ export const COLLECTORS: Record<string, Collector> = {
       return { rows }
     },
   },
-  /** One event log. Options: name, path, detail (glob of count logs), countPattern, unit, task, pausedIn, silentMinutes. */
+  /** One event log. Options: name, path, detail (glob of count logs), countPattern, unit, task or taskMatch, parts, pausedIn, silentMinutes. */
   'event-log': {
     ask: (c, key) => {
       if (!s(c.path)) throw new Error('event-log needs a path.')
-      return { key, kind: 'files', path: c.path, detail: s(c.detail), task: s(c.task) }
+      return { key, kind: 'files', path: c.path, detail: s(c.detail), task: s(c.task), taskMatch: s(c.taskMatch) }
     },
     read: (c, ctx, d, key) => ({ rows: [eventLogRow(c, d, ctx, key)] }),
+  },
+  /** One log with its own words for its steps. Options: name, path, words, taskMatch, gapMinutes. */
+  'step-log': {
+    ask: (c, key) => {
+      if (!s(c.path)) throw new Error('step-log needs a path.')
+      return { key, kind: 'files', path: c.path, taskMatch: s(c.taskMatch) }
+    },
+    read: (c, ctx, d, key) => ({ rows: [stepLogRow(c, d, ctx, key)] }),
   },
   /** Whether programs run. Options: names (without .exe). */
   processes: {

@@ -123,7 +123,7 @@ export class HostPoller {
       progress: r.progress && { ...r.progress, etaAt: undefined }, part: r.part && { ...r.part, etaAt: undefined },
     } : r))
     // A status row names its scheduled task: show the job once.
-    const covered = new Set(rows.filter(r => r.kind !== 'scheduled task' && r.task).map(r => r.task))
+    const covered = new Set(rows.filter(r => r.kind !== 'scheduled task').flatMap(r => [r.task, ...(r.olderTasks ?? [])]))
     return {
       ...base, state,
       error: state === 'unreachable' && this.shellError ? this.shellError : [...new Set(failed.map(x => x.error))].join(' ') || undefined,

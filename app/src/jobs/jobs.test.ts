@@ -6,7 +6,7 @@ import * as os from 'os'
 import * as path from 'path'
 import { addWork, nextWindowStart, RateBook, windowEnd } from './eta'
 import { parseEventLog, parseStatusJson, lastCount, parseTime } from './status-file'
-import { COLLECTORS, eventLogRow, machineOf, releaseReading, stackReading, queueRows, taskRow, type Ctx } from './collectors'
+import { COLLECTORS, eventLogRow, machineOf, stepLogRow, releaseReading, stackReading, queueRows, taskRow, type Ctx } from './collectors'
 import { checkHosts, HostPoller } from './hosts'
 import { buildScript, command, parseReply, runAsks, sshReason, type PsReply } from './powershell'
 import { JOBS_HTML } from './page'
@@ -241,6 +241,60 @@ test('a job with a status log and a task is one row', async () => {
   }))
   await p.poll()
   assert.deepEqual((await p.view(Date.now())).rows.map(r => r.name), ['faces'])
+})
+
+const many = { ...spec, task: undefined, taskMatch: '^T', parts: [3, 12] }
+const HELD = [...RUN, '2026-01-10T14:00:00 STOPPED part 4 (pause for updates)']
+const T1 = { name: 'T one', state: 'Ready', lastRun: at('2026-01-10T18:00:00Z') }
+
+test('a run stopped to pause shows as paused with its count, and names the task that will go on', () => {
+  const c = ctx(at('2026-01-10T20:05:00Z'))
+  const held = { text: HELD.join('\n'), task: undefined }
+  const r = eventLogRow(many, reading({ ...held, tasks: [T1] }), c, 'k')
+  assert.deepEqual([r.state, r.part?.done, r.part?.etaAt, r.progress?.done, r.progress?.total, r.task], ['paused', 222, undefined, 1, 10, 'T one'])
+  assert.equal(eventLogRow(many, reading({ ...held, tasks: [] }), c, 'k').state, 'paused')
+  const ready = eventLogRow(many, reading({ ...held, tasks: [T1, { name: 'T two', state: 'Ready' }] }), c, 'k')
+  assert.match(ready.detail!, /task "T two"/)
+  // With no such line, a task that is gone is an early stop.
+  assert.equal(eventLogRow(many, reading({ task: undefined, tasks: [T1] }), c, 'k').state, 'stopped')
+  assert.equal(parseEventLog([...RUN, '2026-01-10T14:00:00 STOPPED by the user'].join('\n'), CST)!.state, 'stopped')
+})
+
+test('a resumed run keeps the finished parts, and an early stop after it is not hidden', () => {
+  const text = [...HELD, '2026-01-10T16:00:00 RUNNER UP parts 4 to 12', '2026-01-10T16:00:01 STARTED part 4'].join('\n')
+  const two = { name: 'T two', state: 'Running', lastRun: at('2026-01-10T22:00:00Z') }
+  const r = eventLogRow(many, reading({ text, task: undefined, tasks: [T1, two] }), ctx(at('2026-01-10T22:05:00Z')), 'k')
+  assert.deepEqual([r.state, r.progress?.done, r.progress?.total, r.task, r.olderTasks], ['running', 1, 10, 'T two', ['T one']])
+  assert.equal(eventLogRow(many, reading({ text, task: undefined, tasks: [T1, { ...two, state: 'Ready' }] }), ctx(at('2026-01-10T22:05:00Z')), 'k').state, 'stopped')
+})
+
+test('PAUSED and RESUMED lines are read', () => {
+  const p = [...RUN, '2026-01-10T14:00:00 PAUSED for updates']
+  assert.equal(parseEventLog(p.join('\n'), CST)!.state, 'paused')
+  const r = parseEventLog([...p, '2026-01-10T15:00:00 RESUMED'].join('\n'), CST)!
+  assert.deepEqual([r.state, r.currentPart], ['running', 4])
+})
+
+const words = { start: '^GO', end: '^CHECKS DONE', fail: '^(FAILED|STOPPED|CHECKS DONE, [1-9])', steps: [{ match: '^STEP 1', label: 'updates' }, { match: '^STEP 2', label: 'restart', gap: true }, { match: '^AFTER', label: 'checks' }] }
+const steps = (lines: string[], now: string, tasks: object[] = []) =>
+  stepLogRow({ type: 'step-log', name: 'switch', path: 'x', taskMatch: 'S', words }, { found: true, text: lines.join('\n'), tasks }, ctx(at(now)), 'k')
+const S = { name: 'S', state: 'Running', lastRun: 1 }
+
+test('a step log: not started, running, over a restart, done', () => {
+  const l = ['2026-01-10T09:00:00 WAITING for a slot']
+  assert.deepEqual([steps(l, '2026-01-10T15:01:00Z').state, steps(l, '2026-01-10T15:01:00Z').progress], ['waiting', undefined])
+  l.push('2026-01-10T10:00:00 GO', '2026-01-10T10:01:00 STEP 1 updates', '2026-01-10T10:02:00 installed')
+  const run = steps(l, '2026-01-10T16:03:00Z', [S])
+  assert.deepEqual([run.state, run.progress?.done, run.progress?.total], ['running', 0, 3])
+  assert.equal(steps(l, '2026-01-10T16:05:00Z').state, 'stopped')
+  l.push('2026-01-10T10:10:00 STEP 2 restart', '2026-01-10T10:10:01 TASK REMOVED')
+  assert.deepEqual([steps(l, '2026-01-10T16:15:00Z').state, steps(l, '2026-01-10T16:15:00Z').progress?.done], ['waiting', 1])
+  assert.equal(steps(l, '2026-01-10T16:45:00Z').state, 'stopped')
+  l.push('2026-01-10T10:20:00 AFTER RESTART', '2026-01-10T10:21:00 CHECK OK disks')
+  assert.equal(steps(l, '2026-01-10T16:21:30Z', [S]).progress?.done, 2)
+  const end = steps([...l, '2026-01-10T10:22:00 CHECKS DONE, 0 failed', '2026-01-10T10:22:01 TASK REMOVED'], '2026-01-10T16:30:00Z')
+  assert.deepEqual([end.state, end.progress?.done, end.detail], ['done', 3, 'CHECKS DONE, 0 failed'])
+  assert.equal(steps([...l, '2026-01-10T10:22:00 CHECKS DONE, 2 failed'], '2026-01-10T16:30:00Z').state, 'failed')
 })
 
 test('the config is checked, and a host that is off is never contacted', async () => {
