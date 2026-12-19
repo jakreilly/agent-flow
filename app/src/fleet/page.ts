@@ -49,6 +49,7 @@ button.on { border-color:var(--work); color:var(--work); }
 a { color:var(--work); }
 .controls { display:flex; gap:6px; flex-wrap:wrap; align-items:center; font-size:12px; color:var(--dim); }
 code { word-break:break-all; white-space:pre-wrap; background:#1b1f2a; padding:1px 4px; border-radius:4px; font-size:12px; }
+nav { display:flex; gap:4px; } nav a { color:var(--dim); text-decoration:none; padding:0 10px; min-height:44px; display:flex; align-items:center; border-bottom:2px solid transparent; font-size:14px; } nav a.on { color:var(--text); border-color:var(--work); }
 .empty { color:var(--dim); font-size:13px; padding:4px 0; }
 details summary { cursor:pointer; color:var(--dim); font-size:12px; }
 .pbar { height:8px; background:#1f2533; border-radius:4px; overflow:hidden; margin:4px 0; }
@@ -57,7 +58,7 @@ details summary { cursor:pointer; color:var(--dim); font-size:12px; }
 </head>
 <body>
 <header>
-  <h1><span>Fleet</span><span class="controls">
+  <h1><nav aria-label="Views"><a class="on" aria-current="page" href="#">Chats</a><a id="n-jobs" href="/fleet/jobs">Jobs</a></nav><span class="controls">
     <span id="ago">loading</span>
     <button id="m-eff" title="Sample every 10 s; the page refreshes every 10 s">Efficient</button>
     <button id="m-live" title="Sample every 3 s; the page refreshes every 3 s; costs more CPU">Live</button>
@@ -76,6 +77,7 @@ details summary { cursor:pointer; color:var(--dim); font-size:12px; }
 const $ = id => document.getElementById(id)
 const T = new URLSearchParams(location.search).get('t')
 const withT = p => T ? p + (p.includes('?') ? '&' : '?') + 't=' + encodeURIComponent(T) : p
+$('n-jobs').href = withT('/fleet/jobs')
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]))
 const short = id => id ? id.replace('local_', '').slice(0, 8) : ''
 const dur = ms => { if (!(ms > 0)) return ''; const m = Math.round(ms / 60000); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min' }

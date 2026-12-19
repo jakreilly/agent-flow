@@ -7,6 +7,7 @@
 import * as fs from 'fs'
 import * as path from 'path'
 import type { LogWatch } from './config'
+import { parseTime } from '../jobs/status-file'
 
 function readJson<T>(file: string): T | undefined {
   try { return JSON.parse(fs.readFileSync(file, 'utf8')) as T } catch { return undefined }
@@ -139,7 +140,7 @@ export interface Progress {
 
 interface StatusFile {
   name?: string; chat?: string; done?: number; total?: number; unit?: string
-  item?: string; rate60?: number; state?: string; updatedAt?: number
+  item?: string; rate60?: number; state?: string; updatedAt?: number | string
 }
 
 /** History of done counts per job, to work out a rate when the reporter gives none. */
@@ -164,7 +165,7 @@ export function readProgress(dir: string, logs: LogWatch[]): Progress[] {
   for (const file of listJson(dir)) {
     const s = readJson<StatusFile>(file)
     if (!s || typeof s.done !== 'number' || typeof s.total !== 'number') continue
-    let updatedAt = s.updatedAt ?? 0
+    let updatedAt = parseTime(s.updatedAt) ?? 0
     if (!updatedAt) { try { updatedAt = fs.statSync(file).mtimeMs } catch { /* */ } }
     if (Date.now() - updatedAt > 6 * 3600_000) continue // long finished
     out.push(withEta({

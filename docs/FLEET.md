@@ -7,6 +7,7 @@ The fleet view is for running many Claude Code chats on one PC. It shows:
 - the heavy jobs (builds, test runs, benchmarks, face matching, transcodes): how many run against the limit, which chat started each one, and whether it went through the queue
 - progress and an ETA for long jobs that report done and total
 - CPU, RAM and GPU for the whole machine, per chat, and per process
+- long jobs on this PC and on other machines, on its Jobs page ([JOBS.md](JOBS.md))
 
 It only reads data. It never starts, stops, removes or messages anything (chats, processes, files or settings), and it sends nothing off the PC.
 
@@ -123,7 +124,8 @@ node tools/progress-report.mjs "hash photos" 1200 4000 --unit files --chat local
   "heavyCpuPercent": 25,
   "logWatches": [{ "name": "media bench", "path": "C:/path/run.log", "chat": "local_..." }],
   "tokenFile": "C:/Users/you/.secrets/fleet-view.token",
-  "allowHosts": ["pcname.tailnet.ts.net"]
+  "allowHosts": ["pcname.tailnet.ts.net"],
+  "hosts": []
 }
 ```
 

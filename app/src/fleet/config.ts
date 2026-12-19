@@ -64,6 +64,8 @@ export interface FleetConfig {
   tokenFile?: string
   /** Extra Host header names to accept (only with a token), e.g. the machine's tailnet name. */
   allowHosts?: string[]
+  /** Machines shown on the Jobs page, see docs/JOBS.md. Checked in jobs/hosts.ts. */
+  hosts?: unknown
 }
 
 export const DEFAULT_HEAVY_PATTERNS: HeavyPattern[] = [

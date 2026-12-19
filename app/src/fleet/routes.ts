@@ -1,5 +1,6 @@
 /**
  * HTTP routes for the fleet view: GET /fleet (page), GET /fleet.json (snapshot),
+ * GET /fleet/jobs and /fleet/jobs.json (long jobs on every host),
  * POST /fleet/mode (switch efficient/live sampling for this server only).
  */
 import * as fs from 'fs'
@@ -7,8 +8,10 @@ import * as http from 'http'
 import * as path from 'path'
 import { loadConfig, type FleetConfig, type FleetMode } from './config'
 import { Sampler } from './sampler'
-import { buildSnapshot } from './snapshot'
+import { buildSnapshot, type FleetSnapshot } from './snapshot'
 import { FLEET_HTML } from './page'
+import { Jobs } from '../jobs/hosts'
+import { JOBS_HTML } from '../jobs/page'
 
 export const MODE_INTERVAL_S: Record<FleetMode, number> = { efficient: 10, live: 3 }
 
@@ -24,14 +27,19 @@ export function createFleet(overrides: Partial<FleetConfig> = {}): Fleet {
   let cfg = loadConfig(overrides)
   const sampler = new Sampler(MODE_INTERVAL_S[cfg.mode])
   sampler.start()
-  let cache: { at: number; body: string } | undefined
+  let cache: { at: number; data: FleetSnapshot; body?: string } | undefined
+  const jobs = new Jobs(cfg.hosts, () => fresh().data)
+  jobs.start()
+
+  /** Several open pages share one snapshot per second. */
+  function fresh() {
+    if (!cache || Date.now() - cache.at >= 1000) cache = { data: buildSnapshot(cfg, sampler.sample), at: Date.now() }
+    return cache
+  }
 
   function snapshot(): string {
-    // Several open pages share one snapshot per second.
-    if (cache && Date.now() - cache.at < 1000) return cache.body
-    const body = JSON.stringify(buildSnapshot(cfg, sampler.sample))
-    cache = { at: Date.now(), body }
-    return body
+    const c = fresh()
+    return (c.body ??= JSON.stringify(c.data))
   }
 
   return {
@@ -40,6 +48,18 @@ export function createFleet(overrides: Partial<FleetConfig> = {}): Fleet {
       if (req.method === 'GET' && (url === '/fleet' || url === '/fleet/')) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' })
         res.end(FLEET_HTML)
+        return true
+      }
+      if (req.method === 'GET' && url === '/fleet/jobs') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' })
+        res.end(JOBS_HTML)
+        return true
+      }
+      if (req.method === 'GET' && url === '/fleet/jobs.json') {
+        jobs.snapshot().then(d => {
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+          res.end(JSON.stringify(d))
+        }, () => { res.writeHead(500); res.end('The jobs reading failed.') })
         return true
       }
       if (req.method === 'GET' && url === '/fleet.json') {
@@ -101,6 +121,6 @@ export function createFleet(overrides: Partial<FleetConfig> = {}): Fleet {
       }
       return false
     },
-    dispose() { sampler.stop() },
+    dispose() { jobs.stop(); sampler.stop() },
   }
 }

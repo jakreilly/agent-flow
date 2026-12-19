@@ -91,6 +91,13 @@ test('progress status files give an ETA from the reported rate', () => {
   assert.ok(p.etaAt && Math.abs(p.etaAt - (Date.now() + 10_000)) < 2000)
 })
 
+test('a status file with an ISO time is read too', () => {
+  const dir = tmp()
+  fs.writeFileSync(path.join(dir, 'a.json'), JSON.stringify({ name: 'a', done: 1, total: 2, updatedAt: new Date().toISOString() }))
+  const [p] = readProgress(dir, [])
+  assert.ok(Math.abs(Date.now() - p.updatedAt) < 60_000)
+})
+
 test('log tails give done of total', () => {
   const dir = tmp()
   const log = path.join(dir, 'run.log')

@@ -1,0 +1,64 @@
+{
+  "hosts": [
+    {
+      "id": "pc",
+      "name": "This PC",
+      "reach": { "type": "local" },
+      "collectors": [
+        { "type": "heavy-queue" },
+        { "type": "test-lanes", "count": 4, "sitePort": 3100, "browserPort": 3900 },
+        { "type": "supabase-stack" },
+        { "type": "release-console" },
+        { "type": "status-dir", "dir": "~/.agent-flow/progress" },
+        { "type": "scheduled-tasks", "include": "^Nightly ", "services": "^Nightly helper$" },
+        { "type": "machine" }
+      ]
+    },
+    {
+      "id": "box",
+      "name": "Media box",
+      "reach": { "type": "ssh", "target": "someone@box.example.ts.net", "keyFile": "C:/Users/you/.ssh/box_ed25519" },
+      "pollSeconds": 60,
+      "collectors": [
+        {
+          "type": "event-log",
+          "name": "Tag photos, parts 1 to 8",
+          "path": "D:\\jobs\\tag\\status.txt",
+          "detail": "D:\\jobs\\tag\\part-*.log",
+          "task": "Tag photos (one-off)",
+          "unit": "photos",
+          "pausedIn": { "from": "02:00", "to": "06:00" }
+        },
+        { "type": "status-dir", "dir": "D:\\jobs\\status" },
+        { "type": "window", "name": "Backup window", "from": "02:00", "to": "06:00", "process": "kopia" },
+        {
+          "type": "graphql-queue",
+          "name": "Media server",
+          "url": "http://box.example.ts.net:8080/graphql",
+          "query": "{ jobs { id status description progress startTime error } }",
+          "field": "jobs",
+          "keyFile": "~/.secrets/media-server.key",
+          "keyHeader": "ApiKey"
+        },
+        { "type": "scheduled-tasks", "exclude": "^(OneDrive|MicrosoftEdge)" },
+        { "type": "machine" }
+      ]
+    },
+    {
+      "id": "nas",
+      "name": "NAS",
+      "enabled": false,
+      "note": "Its collector is a stub; docs/JOBS.md lists what it needs.",
+      "reach": { "type": "http" },
+      "collectors": [{ "type": "ugreen", "url": "https://nas.example.ts.net:9443" }]
+    },
+    {
+      "id": "pihole",
+      "name": "Pi-hole",
+      "enabled": false,
+      "note": "Its collector is a stub; docs/JOBS.md lists what it needs.",
+      "reach": { "type": "http" },
+      "collectors": [{ "type": "pihole", "url": "http://pihole.example.ts.net", "keyFile": "~/.secrets/pihole.key" }]
+    }
+  ]
+}
