@@ -156,8 +156,13 @@ export function parseStepLog(text: string, offsetMin: number, words: StepWords):
   for (const { at, msg } of logLines(text, offsetMin)) {
     if (is(words.start, msg)) r = { state: 'running', step: 0, detail: msg, startedAt: at, updatedAt: at }
     else if (!r || !r.startedAt) r = { state: 'waiting', step: 0, detail: `Not started yet. Last line: ${msg}`, updatedAt: at }
-    else if (r.state !== 'running') continue
     else {
+      if (r.state !== 'running') {
+        // Only a step that runs again reopens an ended job.
+        const again = words.steps.findIndex(x => is(x.match, msg))
+        if (again < 0) continue
+        r.state = 'running'; r.endedAt = undefined; r.step = again
+      }
       // A failure is tested first: an end line can also carry failed checks.
       if (is(words.fail, msg)) { r.state = 'failed'; r.endedAt = at }
       else if (is(words.end, msg)) { r.state = 'done'; r.endedAt = at; r.step = words.steps.length }

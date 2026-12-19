@@ -156,6 +156,6 @@ A job that is paused and resumed under another task needs two more options:
 
 ## Step logs
 
-`step-log` reads a log that uses its own words. `words` has regular expressions for `start`, `end` and `fail`, and a list of `steps`, each with `match` and `label`. `fail` is tested first, so an end line that reports failed checks counts as failed. A step with `"gap": true` expects the task to be gone for a while, for example over a restart; after `gapMinutes` with no new line, the job shows as stopped.
+`step-log` reads a log that uses its own words. `words` has regular expressions for `start`, `end` and `fail`, and a list of `steps`, each with `match` and `label`. `fail` is tested first, so an end line that reports failed checks counts as failed. A step with `"gap": true` expects the task to be gone for a while, for example over a restart; after `gapMinutes` with no new line, the job shows as stopped. A step line after a failed end reopens the job at that step.
 
 Use status files for new jobs. Event logs exist so that older runners show up without a change.

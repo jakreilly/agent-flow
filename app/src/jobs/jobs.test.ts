@@ -294,7 +294,12 @@ test('a step log: not started, running, over a restart, done', () => {
   assert.equal(steps(l, '2026-01-10T16:21:30Z', [S]).progress?.done, 2)
   const end = steps([...l, '2026-01-10T10:22:00 CHECKS DONE, 0 failed', '2026-01-10T10:22:01 TASK REMOVED'], '2026-01-10T16:30:00Z')
   assert.deepEqual([end.state, end.progress?.done, end.detail], ['done', 3, 'CHECKS DONE, 0 failed'])
-  assert.equal(steps([...l, '2026-01-10T10:22:00 CHECKS DONE, 2 failed'], '2026-01-10T16:30:00Z').state, 'failed')
+  const bad = [...l, '2026-01-10T10:22:00 CHECKS DONE, 2 failed', '2026-01-10T10:22:01 TASK REMOVED']
+  assert.equal(steps(bad, '2026-01-10T16:30:00Z').state, 'failed')
+  // The checks run again after a fix: the job goes on from that step.
+  bad.push('2026-01-10T10:31:00 AFTER RESTART')
+  assert.deepEqual([steps(bad, '2026-01-10T16:31:20Z', [S]).state, steps(bad, '2026-01-10T16:31:20Z', [S]).progress?.done], ['running', 2])
+  assert.equal(steps([...bad, '2026-01-10T10:32:00 CHECKS DONE, 0 failed'], '2026-01-10T16:33:00Z').state, 'done')
 })
 
 test('the config is checked, and a host that is off is never contacted', async () => {
