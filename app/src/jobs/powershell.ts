@@ -4,9 +4,11 @@
  * Each ask reports its own error: a failed read must never look like an empty one.
  */
 import { spawn } from 'child_process'
+import { buildShScript, parseShReply } from './linux'
 import type { Reach } from './types'
 
-export interface Ask { key: string; kind: 'tasks' | 'files' | 'processes' | 'machine'; [option: string]: unknown }
+/** tasks and processes are Windows only; ps, docker, vms and mdstat are Linux only. */
+export interface Ask { key: string; kind: 'tasks' | 'files' | 'processes' | 'machine' | 'ps' | 'docker' | 'vms' | 'mdstat'; [option: string]: unknown }
 
 export interface PsReply {
   at: number
@@ -101,7 +103,7 @@ foreach ($a in $asks) {
       }
       $nv = Get-Command nvidia-smi -ErrorAction SilentlyContinue
       if ($nv) { try { $d.gpu = [string](& $nv.Source --query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu --format=csv,noheader,nounits | Select-Object -First 1) } catch {} }
-    } else { throw "unknown ask" }
+    } else { throw "This host has no $($a.kind) reading: it is a Linux reading." }
     $r[$a.key] = @{ data = $d }
   } catch { $r[$a.key] = @{ error = [string]$_.Exception.Message } }
 }
@@ -119,6 +121,8 @@ export function parseReply(stdout: string): PsReply | undefined {
   try { return JSON.parse(line.slice(line.indexOf(MARK) + MARK.length)) } catch { return undefined }
 }
 
+export const isLinux = (reach: Reach) => reach.type === 'ssh' && reach.os === 'linux'
+
 export function command(reach: Reach): { file: string; args: string[] } {
   if (reach.type === 'local') return { file: 'powershell.exe', args: ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', BOOT] }
   if (reach.type !== 'ssh') throw new Error('This host has no shell; use collectors that talk to a service.')
@@ -127,7 +131,7 @@ export function command(reach: Reach): { file: string; args: string[] } {
   const args = ['-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2']
   if (reach.keyFile) args.push('-i', reach.keyFile, '-o', 'IdentitiesOnly=yes')
   if (reach.port) args.push('-p', String(reach.port))
-  return { file: 'ssh', args: [...args, reach.target, BOOT] }
+  return { file: 'ssh', args: [...args, reach.target, isLinux(reach) ? 'sh -s' : BOOT] }
 }
 
 /** Short reason for a failed ssh call, without the address. */
@@ -144,6 +148,7 @@ export function sshReason(stderr: string): string {
 export function runAsks(reach: Reach, asks: Ask[], timeoutMs = 45_000): Promise<PsReply> {
   return new Promise((resolve, reject) => {
     const { file, args } = command(reach)
+    const linux = isLinux(reach), began = Date.now()
     const child = spawn(file, args, { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] })
     let out = '', err = '', late = false
     const timer = setTimeout(() => { late = true; child.kill() }, timeoutMs)
@@ -152,11 +157,11 @@ export function runAsks(reach: Reach, asks: Ask[], timeoutMs = 45_000): Promise<
     child.on('error', e => { clearTimeout(timer); reject(new Error(`${file} could not start: ${(e as NodeJS.ErrnoException).code ?? 'error'}`)) })
     child.on('close', () => {
       clearTimeout(timer)
-      const reply = parseReply(out)
+      const reply = linux ? parseShReply(out, asks, Date.now() - began) : parseReply(out)
       if (reply) resolve(reply)
       else reject(new Error(late ? `No answer within ${Math.round(timeoutMs / 1000)} s.` : reach.type === 'ssh' ? sshReason(err) : 'The local read ended without an answer.'))
     })
     child.stdin.on('error', () => { /* reported by close */ })
-    child.stdin.end(buildScript(asks))
+    child.stdin.end(linux ? buildShScript(asks) : buildScript(asks))
   })
 }

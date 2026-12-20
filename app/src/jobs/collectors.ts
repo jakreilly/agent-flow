@@ -9,6 +9,7 @@ import * as os from 'os'
 import * as path from 'path'
 import type { FleetSnapshot } from '../fleet/snapshot'
 import { addWork, nextWindowStart, RateBook, windowEnd, type QuietWindow } from './eta'
+import { containerRows, longProcessRows, parsePs, raidReading, runnerRows, vmRows } from './linux-rows'
 import type { Ask } from './powershell'
 import { lastCount, parseEventLog, parseStatusJson, parseStepLog, type RawFile, type StepWords } from './status-file'
 import type { CollectorSpec, Fact, JobRow, JobState, Machine, Reading } from './types'
@@ -213,7 +214,7 @@ export function queueRows(queue: any[], name: string, ctx: Ctx, key: string): Jo
   return queue.map(j => {
     const row: JobRow = {
       id: `queue:${key}:${j.id}`, name: s(j.description) ?? `Job ${j.id}`, kind: `${name} job`, state: QUEUE_STATES[String(j.status).toUpperCase()] ?? 'unknown',
-      detail: s(j.error) ?? (j.status === 'STOPPING' ? 'It is stopping.' : undefined),
+      detail: s(j.error) ?? (String(j.status).toUpperCase() === 'STOPPING' ? 'It is stopping.' : undefined),
       startedAt: j.startTime ? Date.parse(j.startTime) : undefined, readAt: ctx.now,
     }
     // The API gives a share (0 to 1), not a count; a negative one means it does not know.
@@ -345,7 +346,7 @@ export const COLLECTORS: Record<string, Collector> = {
         method: 'POST', headers: { 'Content-Type': 'application/json', ...(secret ? { [s(c.keyHeader) ?? 'ApiKey']: secret } : {}) },
         body: JSON.stringify({ query }),
       }, name)
-      if (!d?.data || d.errors || !(field in d.data)) throw new Error(`${name} refused the query.`)
+      if (!d?.data || typeof d.data !== 'object' || d.errors || !(field in d.data)) throw new Error(`${name} refused the query.`)
       const rows = queueRows(d.data[field] ?? [], name, ctx, key)
       return { rows, facts: [{ label: `${name} queue`, value: rows.length ? `${rows.length} job${rows.length > 1 ? 's' : ''}` : 'empty' }] }
     },
@@ -402,7 +403,32 @@ export const COLLECTORS: Record<string, Collector> = {
       return { facts: [{ label: 'Test lanes', value: `${held.length} of ${Number(c.count) || 4} held` }], rows }
     },
   },
-  // Stubs: docs/JOBS.md says what each one needs.
+  // Linux hosts only (reach os linux).
+  /** RAID arrays from /proc/mdstat: rebuild, resync and check progress, and degraded arrays. */
+  raid: {
+    ask: (_c, key) => ({ key, kind: 'mdstat' }),
+    read: (_c, ctx, d) => raidReading(String(d), ctx.now),
+  },
+  /** Docker containers. Options: include, exclude (regular expressions on the name), sudo (true: ask with sudo -n). */
+  containers: {
+    ask: (c, key) => ({ key, kind: 'docker', sudo: c.sudo === true }),
+    read: (c, ctx, d) => containerRows(String(d), c, ctx.now),
+  },
+  /** Virtual machines: virsh -r when the login may use it, else the QEMU processes. */
+  vms: {
+    ask: (_c, key) => ({ key, kind: 'vms' }),
+    read: (_c, ctx, d) => vmRows(d, ctx.now),
+  },
+  /** Self-hosted CI runners and the jobs they run. Options: listener, worker (regular expressions on the command line). */
+  'ci-runners': {
+    ask: (_c, key) => ({ key, kind: 'ps' }),
+    read: (c, ctx, d) => runnerRows(parsePs(String(d)), c, ctx.now),
+  },
+  /** Long processes. Options: names, exclude, minMinutes (30), minCpu (20), max (10), showArgs (false). */
+  'long-processes': {
+    ask: (_c, key) => ({ key, kind: 'ps' }),
+    read: (c, ctx, d) => longProcessRows(parsePs(String(d)), c, ctx.now),
+  },
+  // Stub: docs/JOBS.md says what it needs.
   pihole: notBuilt('Pi-hole'),
-  ugreen: notBuilt('UGREEN NAS'),
 }

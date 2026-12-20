@@ -115,7 +115,7 @@ function hostCard(h) {
     x += '<div class="meters">' + meter('CPU', m.cpu, m.cpu === undefined ? 'next read' : m.cpu + '%') +
       meter('RAM', m.memUsedMB / m.memTotalMB * 100, (m.memUsedMB / 1024).toFixed(1) + ' of ' + (m.memTotalMB / 1024).toFixed(0) + ' GB') +
       (m.gpu ? meter('GPU', m.gpu.util, m.gpu.util + '%' + (m.gpu.tempC ? ', ' + m.gpu.tempC + ' °C' : '')) : meter('GPU', 0, 'n/a')) +
-      m.drives.map(d => meter(esc(d.name) + ' free', (1 - d.freeGB / d.totalGB) * 100, n(d.freeGB) + ' GB')).join('') + '</div>' +
+      m.drives.map(d => meter(esc(d.name) + ' free', d.totalGB > 0 ? (1 - d.freeGB / d.totalGB) * 100 : 0, n(d.freeGB) + ' GB')).join('') + '</div>' +
       '<div class="sub" style="margin-top:6px">CPU is the average since the read before. Up since ' + (m.bootAt ? when(m.bootAt) : 'not known') + '. Read ' + clock(m.readAt) + (down ? ', before contact was lost' : '') + '.</div>'
   }
   if (h.facts.length) x += '<dl>' + h.facts.map(f => '<dt>' + esc(f.label) + '</dt><dd class="' + (f.warn ? 'warn' : '') + '">' + esc(f.value) + '</dd>').join('') + '</dl>'

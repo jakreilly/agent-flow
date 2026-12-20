@@ -28,8 +28,8 @@ export function createFleet(overrides: Partial<FleetConfig> = {}): Fleet {
   const sampler = new Sampler(MODE_INTERVAL_S[cfg.mode])
   sampler.start()
   let cache: { at: number; data: FleetSnapshot; body?: string } | undefined
+  // Hosts are first read when the Jobs page is first asked for, so a process whose Jobs page nobody opens never contacts them.
   const jobs = new Jobs(cfg.hosts, () => fresh().data)
-  jobs.start()
 
   /** Several open pages share one snapshot per second. */
   function fresh() {

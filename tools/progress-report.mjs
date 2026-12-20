@@ -26,6 +26,7 @@ function opts(argv) {
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--pipe') o.pipe = true
     else if (argv[i] === '--start' || argv[i] === '--finish') o[argv[i].slice(2)] = true
+    else if (argv[i] === '--fail' && (i + 1 >= argv.length || argv[i + 1].startsWith('--'))) o.fail = ''
     else if (argv[i].startsWith('--')) o[argv[i].slice(2)] = argv[++i]
     else o.pos.push(argv[i])
   }
@@ -68,7 +69,7 @@ if (o.pipe) {
   if (o.start) {
     write({ name, chat: o.chat, unit: o.unit, state: 'running', startedAt: Date.now(), done: o.total ? 0 : undefined, total: number(o.total), pid: number(o.pid), heartbeatS: number(o.heartbeat) })
   } else {
-    write({ ...previous(name), name, state: o.finish ? 'done' : 'failed', endedAt: Date.now(), error: o.fail })
+    write({ ...previous(name), name, state: o.finish ? 'done' : 'failed', endedAt: Date.now(), error: o.fail || undefined })
   }
 } else {
   const [name, done, total] = o.pos

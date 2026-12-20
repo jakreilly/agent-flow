@@ -48,9 +48,18 @@
       "id": "nas",
       "name": "NAS",
       "enabled": false,
-      "note": "Its collector is a stub; docs/JOBS.md lists what it needs.",
-      "reach": { "type": "http" },
-      "collectors": [{ "type": "ugreen", "url": "https://nas.example.ts.net:9443" }]
+      "note": "Turn on when SSH and the reader login work: docs/JOBS.md, To connect a Linux host.",
+      "reach": { "type": "ssh", "os": "linux", "target": "reader@nas.example.ts.net", "keyFile": "C:/Users/you/.ssh/nas_reader_ed25519" },
+      "pollSeconds": 60,
+      "collectors": [
+        { "type": "machine" },
+        { "type": "raid" },
+        { "type": "containers" },
+        { "type": "vms" },
+        { "type": "ci-runners" },
+        { "type": "long-processes", "minMinutes": 30, "minCpu": 20 },
+        { "type": "status-dir", "dir": "~/.agent-flow/progress" }
+      ]
     },
     {
       "id": "pihole",

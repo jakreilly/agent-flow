@@ -7,7 +7,9 @@ import * as path from 'path'
 import { addWork, nextWindowStart, RateBook, windowEnd } from './eta'
 import { parseEventLog, parseStatusJson, lastCount, parseTime } from './status-file'
 import { COLLECTORS, eventLogRow, machineOf, stepLogRow, releaseReading, stackReading, queueRows, taskRow, type Ctx } from './collectors'
-import { checkHosts, HostPoller } from './hosts'
+import { checkHosts, HostPoller, Jobs } from './hosts'
+import { buildShScript, parseShReply, q, qPath } from './linux'
+import { containerRows, longProcessRows, parsePs, raidReading, runnerRows, vmRows } from './linux-rows'
 import { buildScript, command, parseReply, runAsks, sshReason, type PsReply } from './powershell'
 import { JOBS_HTML } from './page'
 import type { HostConfig } from './types'
@@ -388,4 +390,142 @@ test('the page has valid script and no control that changes a host', () => {
   const js = /<script>([\s\S]*)<\/script>/.exec(JOBS_HTML)![1]
   assert.doesNotThrow(() => new Function(js))
   assert.doesNotMatch(JOBS_HTML, /<button|<form|method:\s*'POST'/)
+})
+
+// ─── Review fixes ────────────────────────────────────────────────────────────
+
+test('a broken host entry is a config problem, never a crash', () => {
+  const { hosts, problems } = checkHosts([null, 'x', host({ id: 'z', collectors: [null as any, { type: 'constructor' }, { type: 'machine' }] })])
+  assert.deepEqual(hosts.map(h => h.collectors.map(c => c.type)), [['machine']])
+  assert.equal(problems.length, 4)
+})
+
+test('hosts are first read when the Jobs page is first asked for', async () => {
+  let calls = 0
+  const jobs = new Jobs([host()], () => ({}) as any, async () => { calls++; return reply([]) })
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(calls, 0)
+  await jobs.snapshot()
+  await new Promise(r => setTimeout(r, 20))
+  assert.equal(calls, 1)
+  jobs.stop()
+})
+
+test('the speed book forgets jobs not seen for a day', () => {
+  const b = new RateBook()
+  b.add('old', 's', 1, 0)
+  b.add('new', 's', 1, 25 * 3600_000)
+  assert.equal(b.size, 1)
+})
+
+// ─── Linux hosts ─────────────────────────────────────────────────────────────
+
+const LIN = { type: 'ssh' as const, target: 'me@nas', os: 'linux' as const }
+
+test('a Linux host gets sh, and options stay single-quoted words', () => {
+  assert.equal(command(LIN).args.at(-1), 'sh -s')
+  assert.equal(q(`a'; rm -rf /; '`), `'a'\\''; rm -rf /; '\\'''`)
+  assert.equal(qPath('~/jobs/x y'), `"$HOME"'/jobs/x y'`)
+  const sh = buildShScript([{ key: '0:event-log', kind: 'files', path: '$(reboot)', detail: '/x/`reboot`*.log' }])
+  assert.doesNotMatch(sh.replace(/'[^']*'/g, ''), /reboot/)
+  const all = buildShScript((['machine', 'mdstat', 'ps', 'docker', 'vms'] as const).map(kind => ({ key: kind, kind })).concat([{ key: 'f', kind: 'files' as any, dir: '/jobs' }, { key: 'g', kind: 'files' as any, path: '/jobs/s.txt', detail: '/jobs/p-*.log' } as any]))
+  assert.doesNotMatch(all, /\b(rm|mv|cp|tee|dd|kill|reboot|shutdown|systemctl|mkdir|touch|chmod|chown|sudo)\b|>\s*[^&/\s]/)
+})
+
+const b64 = (s: string) => Buffer.from(s).toString('base64')
+const SH_OUT = [
+  'motd noise',
+  '@@FLEET@@ AT 1768046400000 -0600',
+  '@@FLEET@@ BEGIN 0:machine stat', 'cpu  100 0 100 700 100 0 0 0 0 0', '', '@@FLEET@@ END 0:machine stat 0',
+  '@@FLEET@@ BEGIN 0:machine meminfo', 'MemTotal:       65536000 kB', 'MemFree:         1000000 kB', 'MemAvailable:   32768000 kB', '', '@@FLEET@@ END 0:machine meminfo 0',
+  '@@FLEET@@ BEGIN 0:machine uptime', '3600.00 7200.00', '', '@@FLEET@@ END 0:machine uptime 0',
+  '@@FLEET@@ BEGIN 0:machine df',
+  'Filesystem     Type  1024-blocks       Used  Available Capacity Mounted on',
+  '/dev/md1       btrfs 20000000000 5000000000 15000000000      25% /volume1',
+  '/dev/md1       btrfs 20000000000 5000000000 15000000000      25% /volume1/docker/x',
+  '/dev/md1       btrfs 20000000000 5000000000 15000000000      25% /home',
+  'tmpfs          tmpfs     8000000          0     8000000       0% /run',
+  '', '@@FLEET@@ END 0:machine df 0',
+  '@@FLEET@@ BEGIN 1:status-dir dir', `FILE 1768046300 1 ${b64('a.json')}`, b64('{"name":"a","state":"running","done":1,"total":4}'), '', '@@FLEET@@ END 1:status-dir dir 0',
+  '@@FLEET@@ BEGIN 2:containers docker', 'permission denied while trying to connect to the Docker daemon socket', '', '@@FLEET@@ END 2:containers docker 1',
+  '@@FLEET@@ BEGIN _ times', '0m0.01s 0m0.02s', '0m0.10s 0m0.07s', '', '@@FLEET@@ END _ times 0',
+].join('\n')
+
+test('the Linux reply reads into the shapes the collectors know', () => {
+  const asks = [{ key: '0:machine', kind: 'machine' as const }, { key: '1:status-dir', kind: 'files' as const, dir: '/x' }, { key: '2:containers', kind: 'docker' as const }]
+  const r = parseShReply(SH_OUT, asks, 300)!
+  assert.deepEqual([r.at, r.offsetMin, r.cpuMs], [1768046400000, -360, 200])
+  const m = machineOf(r.r['0:machine'].data, ctx(0))
+  assert.deepEqual([m.memTotalMB, m.memUsedMB, m.drives.map(d => d.name), m.bootAt], [64000, 32000, ['/volume1'], 1768046400000 - 3600_000])
+  assert.deepEqual(r.r['1:status-dir'].data.files[0], { name: 'a.json', mtime: 1768046300000, pidAlive: true, text: '{"name":"a","state":"running","done":1,"total":4}' })
+  assert.match(r.r['2:containers'].error!, /permission denied/)
+  assert.equal(parseShReply('no marker', asks, 1), undefined)
+})
+
+test('RAID rebuilds show progress and an ETA; a degraded array is a problem', () => {
+  const text = `Personalities : [raid5]
+md1 : active raid5 sda3[0] sdb3[1] sdc3[2]
+      1000 blocks super 1.2 level 5, 64k chunk, algorithm 2 [3/2] [UU_]
+      [===>.................]  recovery = 17.5% (175/1000) finish=120.0min speed=204800K/sec
+md2 : active raid1 sdd[0]
+      100 blocks [2/1] [U_]
+md3 : active raid1 sde[0] sdf[1]
+      100 blocks [2/2] [UU]
+unused devices: <none>`
+  const r = raidReading(text, 0)
+  assert.deepEqual(r.rows!.map(x => [x.name, x.state, x.progress?.done, x.progress?.etaAt]), [['RAID md1 recovery', 'running', 17.5, 120 * 60_000], ['RAID md2', 'failed', undefined, undefined]])
+  assert.equal(r.facts!.filter(f => f.warn).length, 2)
+})
+
+test('containers: running is always-on, a bad exit or unhealthy is a problem', () => {
+  const out = ['web|nginx|running|Up 3 hours (healthy)', 'db|pg|running|Up 2 days (unhealthy)', 'job|x|exited|Exited (1) 2 hours ago', 'ok|x|exited|Exited (0) 5 minutes ago', 'loop|x|restarting|Restarting (1) 4 seconds ago', 'skip|x|running|Up 1 hour'].join('\n')
+  const r = containerRows(out, { exclude: '^skip$' }, 10 * 864e5)
+  assert.deepEqual(r.rows!.map(x => [x.name, x.state]), [['web', 'running'], ['db', 'failed'], ['job', 'failed'], ['ok', 'done'], ['loop', 'failed']])
+  assert.equal(r.rows![0].startedAt, 10 * 864e5 - 3 * 36e5)
+  assert.equal(r.rows![2].endedAt, 10 * 864e5 - 2 * 36e5)
+  assert.equal(r.facts![0].value, '1 running, 4 stopped')
+})
+
+test('virtual machines from virsh, else from QEMU processes', () => {
+  const v = vmRows({ virsh: ' Id   Name    State\n-----------------------\n 1    win11   running\n -    ha      shut off\n', qemu: '' }, 0)
+  assert.deepEqual(v.rows!.map(x => [x.name, x.state]), [['win11', 'running'], ['ha', 'off']])
+  const q2 = vmRows({ qemu: '  600 /usr/bin/qemu-system-x86_64 -name guest=homeassist,debug-threads=on -m 4096' }, 1_000_000)
+  assert.deepEqual(q2.rows!.map(x => [x.name, x.startedAt]), [['homeassist', 400_000]])
+})
+
+test('CI runners and long processes come from one process list', () => {
+  const ps = parsePs([
+    '  10     1  86400  0.1  50000 /home/r/actions-runner/bin/Runner.Listener run --startuptype service',
+    '  20    10    600 95.0 2097152 /home/r/actions-runner/bin/Runner.Worker spawnclient 123 456',
+    '  30     1   7200 40.0 1048576 /usr/bin/ffmpeg -i in.mkv --token=SECRET out.mkv',
+    '  40     2  90000  0.0      0 [kworker/0:1]',
+    '  50     1   7200  1.0   1000 /usr/sbin/sshd -D',
+  ].join('\n'))
+  const r = runnerRows(ps, {}, 1e7)
+  assert.deepEqual(r.rows!.map(x => [x.kind, x.state, x.service]), [['CI runner', 'running', true], ['CI runner job', 'running', undefined]])
+  assert.equal(r.facts![0].value, '1 online, 1 job running')
+  const l = longProcessRows(ps, {}, 1e7)
+  assert.deepEqual(l.rows!.map(x => x.name), ['ffmpeg'])
+  assert.doesNotMatch(JSON.stringify(l), /SECRET/)
+  assert.deepEqual(longProcessRows(ps, { names: 'sshd' }, 1e7).rows!.map(x => x.name), ['sshd'])
+})
+
+test('a Linux collector on a Windows host says so, and the reverse', () => {
+  assert.match(buildScript([{ key: 'k', kind: 'ps' }]), /Linux reading/)
+  assert.match(buildShScript([{ key: 'k', kind: 'tasks' }]), /no tasks reading/)
+  assert.ok(parseShReply('@@FLEET@@ AT 1 +0000\n@@FLEET@@ BEGIN k error\nThis host has no tasks reading.\n@@FLEET@@ END k error 3\n', [{ key: 'k', kind: 'tasks' }], 1)!.r.k.error)
+})
+
+const sh = { skip: (() => { try { execFileSync('sh', ['-c', 'true']); return false } catch { return 'needs sh' } })() }
+
+test('the sh script reads status files and logs for real', sh, () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'jobs-sh-')).replace(/\\/g, '/')
+  fs.writeFileSync(path.join(dir, 'gone.json'), JSON.stringify({ name: 'gone', state: 'running', pid: 999999 }))
+  fs.writeFileSync(path.join(dir, "it's.txt"), RUN.join('\n'))
+  fs.writeFileSync(path.join(dir, 'part-4.log'), '7 of 2000 items')
+  const asks = [{ key: 'd', kind: 'files' as const, dir }, { key: 'f', kind: 'files' as const, path: `${dir}/it's.txt`, detail: `${dir}/part-*.log` }, { key: 'n', kind: 'files' as const, path: `${dir}/nope` }]
+  const out = execFileSync('sh', ['-s'], { input: buildShScript(asks), encoding: 'utf8' })
+  const r = parseShReply(out, asks, 1)!
+  assert.deepEqual(r.r.d.data.files.map((f: any) => [f.name, f.pidAlive]), [['gone.json', false]])
+  assert.deepEqual([r.r.f.data.text.includes('RUNNER UP'), r.r.f.data.detail?.name, r.r.n.data.found], [true, 'part-4.log', false])
 })

@@ -8,6 +8,7 @@ import type { CollectorSpec, HostConfig, HostView, JobRow, JobsSnapshot, Reach, 
 /** With nobody on the page, hosts are read this often, so counts and speeds stay known at little cost. */
 const QUIET_S = 300
 const VIEW_FOR_MS = 10 * 60_000
+const REACH_TYPES = ['local', 'ssh', 'http']
 
 type Runner = (reach: Reach, asks: Ask[]) => Promise<PsReply>
 
@@ -17,14 +18,15 @@ export function checkHosts(raw: unknown): { hosts: HostConfig[]; problems: strin
   const hosts: HostConfig[] = [], problems: string[] = []
   if (raw === undefined) return { hosts, problems }
   if (!Array.isArray(raw)) return { hosts, problems: ['"hosts" in the config must be a list.'] }
+  const known = (c: unknown): c is CollectorSpec => !!c && typeof c === 'object' && Object.prototype.hasOwnProperty.call(COLLECTORS, (c as CollectorSpec).type)
   for (const h of raw as HostConfig[]) {
-    const id = h && typeof h.id === 'string' ? h.id : ''
+    const id = h && typeof h === 'object' && typeof h.id === 'string' ? h.id : ''
     if (!id || typeof h.name !== 'string') { problems.push('A host needs an id and a name.'); continue }
     if (hosts.some(x => x.id === id)) { problems.push(`Host id "${id}" is used twice.`); continue }
-    if (!h.reach || !['local', 'ssh', 'http'].includes(h.reach.type)) { problems.push(`Host "${id}" needs reach.type local, ssh or http.`); continue }
-    const list = Array.isArray(h.collectors) ? h.collectors : []
-    for (const c of list) if (!COLLECTORS[c.type]) problems.push(`Host "${id}" names an unknown collector "${c.type}".`)
-    hosts.push({ ...h, collectors: list.filter(c => COLLECTORS[c.type]) })
+    if (!h.reach || typeof h.reach !== 'object' || !REACH_TYPES.includes(h.reach.type)) { problems.push(`Host "${id}" needs reach.type ${REACH_TYPES.join(', ')}.`); continue }
+    const list: unknown[] = Array.isArray(h.collectors) ? h.collectors : []
+    for (const c of list) if (!known(c)) problems.push(`Host "${id}" names an unknown collector "${String((c as CollectorSpec | null)?.type)}".`)
+    hosts.push({ ...h, collectors: list.filter(known) })
   }
   return { hosts, problems }
 }
@@ -153,12 +155,13 @@ export class Jobs {
   }
 
   start() {
+    if (this.timer) return
     this.tick()
     this.timer = setInterval(() => this.tick(), 5000)
     this.timer.unref()
   }
 
-  stop() { clearInterval(this.timer) }
+  stop() { clearInterval(this.timer); this.timer = undefined }
 
   private tick() {
     const now = Date.now()
@@ -167,6 +170,7 @@ export class Jobs {
 
   async snapshot(): Promise<JobsSnapshot> {
     this.viewedAt = Date.now()
+    if (!this.timer) this.start()
     this.tick()
     return { at: Date.now(), problems: this.problems, hosts: await Promise.all(this.pollers.map(p => p.view(Date.now()))) }
   }

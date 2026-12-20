@@ -2,8 +2,8 @@
 
 export type Reach =
   | { type: 'local' }
-  /** SSH to a host whose login shell is Windows PowerShell. Key login only. */
-  | { type: 'ssh'; target: string; keyFile?: string; port?: number }
+  /** SSH with key login only. os windows (the default): the login shell is Windows PowerShell. os linux: any host with sh. */
+  | { type: 'ssh'; target: string; keyFile?: string; port?: number; os?: 'windows' | 'linux' }
   /** No shell: every collector talks to a service API by its own url. */
   | { type: 'http' }
 

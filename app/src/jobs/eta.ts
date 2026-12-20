@@ -45,7 +45,7 @@ export function addWork(t: number, workMs: number, w: QuietWindow | undefined, o
   return t + left
 }
 
-interface Track { key: string; points: Array<{ at: number; done: number }>; changedAt: number; firstAt: number; rate?: number }
+interface Track { key: string; points: Array<{ at: number; done: number }>; changedAt: number; firstAt: number; seenAt: number; rate?: number }
 
 export interface Measured {
   rate?: number
@@ -58,16 +58,19 @@ export interface Measured {
 /** Remembers counts between reads and turns them into a speed over the last half hour. */
 export class RateBook {
   private tracks = new Map<string, Track>()
+  private sweptAt = 0
   constructor(private windowMs = 30 * MIN, private minSpanMs = 3 * MIN) {}
 
   /** segment changes when the count restarts (a new part): the old speed is kept until the new one is measured. */
   add(id: string, segment: string, done: number, at: number): Measured {
+    this.forget(at)
     let t = this.tracks.get(id)
     const last = t?.points[t.points.length - 1]
     if (!t || t.key !== segment || (last && done < last.done)) {
-      t = { key: segment, points: [], changedAt: at, firstAt: at, rate: t?.rate }
+      t = { key: segment, points: [], changedAt: at, firstAt: at, seenAt: at, rate: t?.rate }
       this.tracks.set(id, t)
     } else if (last && done !== last.done) t.changedAt = at
+    t.seenAt = at
     if (!last || t.points.length === 0 || at > last.at) t.points.push({ at, done })
     while (t.points.length > 2 && at - t.points[1].at >= this.windowMs) t.points.shift()
     const a = t.points[0], b = t.points[t.points.length - 1]
@@ -79,6 +82,15 @@ export class RateBook {
   /** Forget the points, keep the speed: used while a job is paused, so the pause is not counted as slow work. */
   pause(id: string, at: number) {
     const t = this.tracks.get(id)
-    if (t) { t.points = []; t.changedAt = at }
+    if (t) { t.points = []; t.changedAt = at; t.seenAt = at }
   }
+
+  /** Jobs not seen for a day have ended: their tracks are dropped, so the book does not grow for ever. */
+  private forget(at: number) {
+    if (at - this.sweptAt < 3600_000) return
+    this.sweptAt = at
+    for (const [id, t] of this.tracks) if (at - t.seenAt > 24 * 3600_000) this.tracks.delete(id)
+  }
+
+  get size() { return this.tracks.size }
 }

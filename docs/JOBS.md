@@ -26,12 +26,12 @@ Hosts live in `~/.agent-flow/fleet.config.json` under `"hosts"`, outside the rep
 | Field | Meaning |
 | --- | --- |
 | `id`, `name` | A short id, and the name on the page. |
-| `reach` | `{"type":"local"}`, `{"type":"ssh","target":"user@host","keyFile":"...","port":22}`, or `{"type":"http"}` for a host with only a service API. |
-| `pollSeconds` | Time between reads while the page is open. The default is 60, which is also the minimum for a remote host. With nobody on the page, hosts are read every 5 minutes. |
+| `reach` | `{"type":"local"}`, `{"type":"ssh","target":"user@host","keyFile":"...","port":22}` (add `"os":"linux"` for a Linux host), or `{"type":"http"}` for a host with only a service API. |
+| `pollSeconds` | Time between reads while the page is open. The default is 60, which is also the minimum for a remote host. With nobody on the page, hosts are read every 5 minutes. No host is read before the Jobs page is first opened after a start, so a second program that serves the fleet routes adds no reads unless someone opens its Jobs page. |
 | `enabled` | `false` lists the host as "Not connected yet" and never contacts it. |
 | `collectors` | What to read. See below. |
 
-An SSH host needs key login and Windows PowerShell as its login shell. All shell collectors of a host share one SSH call. The script goes in on stdin, runs below normal priority, and writes no file. The page shows how much CPU time each read cost there.
+An SSH host needs key login. A Windows host needs Windows PowerShell as its login shell; a Linux host (`"os":"linux"`) needs only `sh`. All shell collectors of a host share one SSH call. The script goes in on stdin, runs at low priority, and writes no file. The page shows how much CPU time each read cost there.
 
 ## Collectors
 
@@ -40,16 +40,21 @@ An SSH host needs key login and Windows PowerShell as its login shell. All shell
 | `status-dir` | A folder of status files (see below) | `dir`, `pausedIn` |
 | `event-log` | One text log of job steps | `name`, `path`, `task` or `taskMatch`, `parts`, `detail`, `countPattern`, `unit`, `pausedIn`, `silentMinutes` (45) |
 | `step-log` | One text log with its own words for its steps | `name`, `path`, `taskMatch`, `words`, `gapMinutes` (20) |
-| `scheduled-tasks` | Windows tasks in the root folder: state, last run, result, next run | `include`, `exclude`, `services` (regular expressions; a service is always on and not counted as a job) |
+| `scheduled-tasks` | (Windows) Tasks in the root folder: state, last run, result, next run | `include`, `exclude`, `services` (regular expressions; a service is always on and not counted as a job) |
 | `window` | A daily window, and whether its program runs | `name`, `from`, `to`, `process` |
-| `processes` | Whether programs run | `names` (without `.exe`) |
-| `machine` | CPU, RAM, GPU, free space per drive, start time | |
+| `processes` | (Windows) Whether programs run | `names` (without `.exe`) |
+| `machine` | CPU, RAM, GPU, free space per drive, start time. On Linux: per file system, once per device, and no GPU. | |
+| `raid` | (Linux) md arrays from `/proc/mdstat`: rebuild, resync and check progress with the kernel's ETA, and degraded arrays | |
+| `containers` | (Linux) Docker containers: running ones are always-on; a bad exit, a restart loop or "unhealthy" is a problem | `include`, `exclude`, `sudo` (see below) |
+| `vms` | (Linux) Virtual machines, from `virsh -r list --all`, else from the QEMU processes | |
+| `ci-runners` | (Linux) Self-hosted CI runners (GitHub Actions, Gitea, Forgejo, GitLab), also in containers, and the job each one runs | `listener`, `worker` (regular expressions on the command line) |
+| `long-processes` | (Linux) Processes that have run long and use CPU, or that match `names` | `names`, `exclude`, `minMinutes` (30), `minCpu` (20, the average since the process started), `max` (10), `showArgs` (false: only the program name is shown, as command lines can hold tokens) |
 | `graphql-queue` | A server's own job queue, over GraphQL. The list items need `id` and `status`, and can have `description`, `progress` (0 to 1), `startTime` and `error`. | `name`, `url`, `query`, `field` (the list in the answer), `keyFile` (read for each call, never shown), `keyHeader` |
 | `heavy-queue` | Heavy-job slots, running and waiting jobs (this PC only) | |
 | `test-lanes` | Held test lanes (this PC only) | `count`, `sitePort`, `browserPort` |
 | `supabase-stack` | Local Supabase containers (this PC only) | |
 | `release-console` | The release queue | `url` |
-| `pihole`, `ugreen` | Stubs, not built yet | |
+| `pihole` | A stub, not built yet | |
 
 A host needs no code. A new kind of source is one entry in `COLLECTORS` in `app/src/jobs/collectors.ts`. A collector that cannot read must throw an error, never return an empty list: an empty list means "nothing runs".
 
@@ -62,13 +67,19 @@ Pi-hole 6 has a REST API under `/api`. The stub needs:
 
 Check the paths against the API page that your own Pi-hole serves at `/api/docs`.
 
-### To connect a UGREEN NAS
+### To connect a Linux host (a NAS, a Raspberry Pi)
 
-Check first what the NAS offers. Two ways are likely:
-- **SSH.** UGOS is based on Linux. The shell collectors use PowerShell today, so this needs a POSIX version of the script in `powershell.ts`: `df`, `/proc/loadavg`, `/proc/meminfo`, `/proc/mdstat` (RAID rebuild progress) and `docker ps`. That version would then also serve a Raspberry Pi and any other Linux host.
-- **A service API**, if your UGOS version documents one, with `reach.type` `http`.
+`status-dir`, `event-log`, `step-log` and `machine` work on Linux too, with the Linux collectors above. On the host:
 
-Jobs on the NAS can write status files in both cases.
+1. Turn on SSH.
+2. Make a login for the page that is not an administrator. Give it key login only.
+3. Put the public half of a key from this PC in that login's `~/.ssh/authorized_keys`, and log in once by hand from this PC to accept the host key. The page uses `BatchMode`, so it never asks for a password or a new host key.
+4. Containers: Docker lists containers only for root and the `docker` group, and that group is as strong as root. Either leave `containers` out, or allow the login exactly one command as root with a sudoers line, and set `"sudo": true`:
+   `reader ALL=(root) NOPASSWD: /usr/bin/docker ps -a --no-trunc --format {{.Names}}|{{.Image}}|{{.State}}|{{.Status}}`
+   Without `"sudo": true` the page never calls sudo, so a refused sudo cannot fill the host's log.
+5. Virtual machines: `virsh -r` needs the `libvirt` group. Without it, the page names the running guests from their QEMU processes.
+
+Jobs on the host can write status files, as on Windows.
 
 ## Status files: how a job reports itself
 
@@ -133,7 +144,7 @@ node tools/progress-report.mjs "hash photos" --fail "disk full"
 
 ## Event logs: jobs that already write text
 
-The `event-log` collector reads a text file with one step per line: `<local time> <EVENT> <text>`, for example `2026-01-10T12:00:00 STARTED part 3`.
+The `event-log` collector reads a text file with one step per line: `<local time> <EVENT> <text>`, for example `2026-01-10T12:00:00 STARTED part 3`. The times carry no zone, so they are read with the host's UTC offset at the time of the read: after a change to or from summer time, lines from before the change are one hour off.
 
 | Event | Meaning |
 | --- | --- |
