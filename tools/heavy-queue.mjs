@@ -12,15 +12,17 @@
 //       limit for a while. Prints the ticket id. The slot frees itself when <pid>
 //       ends, or with: node heavy-queue.mjs release <id>. Only "run" waits.
 //   node heavy-queue.mjs status
+//   node heavy-queue.mjs history [count]           dead tickets that were cleared, newest first
 //   node heavy-queue.mjs hold --reason "<text>"   no waiting job starts until resume
 //   node heavy-queue.mjs resume                    clears the hold
 //
 // A ticket records its processes by pid + start time + image name, so a pid reused by
 // another program after the job ended does not keep the ticket alive.
 //
-// It removes nothing it did not create: a job drops only its own ticket and lock.
-// Tickets whose process has ended are skipped, not deleted; "release" is for
-// your own ticket only.
+// Dead tickets clear themselves: run, claim and status move a ticket to the
+// "cleared" folder once its job and its queue process are both proven gone. Nothing
+// is deleted ("history" lists them), and a ticket that cannot be proven dead stays.
+// A lock left by a crash is never removed. "release" is for your own ticket only.
 //
 // Tickets live in HEAVY_QUEUE_DIR (default ~/.agent-flow/heavy/tickets), one
 // JSON file each. A ticket whose process has ended no longer counts. When the fleet
@@ -36,6 +38,7 @@ import { pathToFileURL } from 'node:url'
 
 const DIR = process.env.HEAVY_QUEUE_DIR || path.join(os.homedir(), '.agent-flow', 'heavy')
 const TICKETS = path.join(DIR, 'tickets')
+const CLEARED = path.join(DIR, 'cleared')
 const LOCK = path.join(DIR, 'lock')
 const HOLD = path.join(DIR, 'hold.json')
 const LIMIT = Number(process.env.HEAVY_LIMIT) || 2
@@ -194,7 +197,46 @@ function readAllTickets() {
   return all.sort((a, b) => a.queuedAt - b.queuedAt)
 }
 
-/** Live tickets only. Dead ones are skipped, never deleted (the owner clears old tickets). */
+/** Whether a process is certainly over. Doubt (no identity to compare, or a failed query) means no. */
+function provenGone(pid, id) {
+  if (!alive(pid)) return true
+  procCache.delete(pid)
+  const info = procInfo([pid]).get(pid)
+  if (!info || !id) return false
+  return !!(id.start && info.start && id.start !== info.start) || !!(id.image && info.image && id.image !== info.image)
+}
+
+/** Move dead tickets to the cleared folder. Call it inside the lock. A failure leaves the ticket for next time. */
+function clearDead(all) {
+  for (const t of all) {
+    if (!t.dead) continue
+    try {
+      // The queue process outlives its job for a moment, to drop the ticket itself.
+      if (!provenGone(t.waiterPid, t.waiterId)) continue
+      if (t.pid !== t.waiterPid && !provenGone(t.pid, t.pidId)) continue
+      fs.mkdirSync(CLEARED, { recursive: true })
+      fs.renameSync(path.join(TICKETS, t.id + '.json'), path.join(CLEARED, `${Date.now()}-${t.id}.json`))
+      t.cleared = true
+    } catch {}
+  }
+}
+
+/** Cleared tickets, newest first. */
+function readCleared() {
+  let files = []
+  try { files = fs.readdirSync(CLEARED) } catch {}
+  const out = []
+  for (const f of files) {
+    const m = f.match(/^(\d+)-.*\.json$/)
+    if (!m) continue
+    try { out.push({ ...JSON.parse(fs.readFileSync(path.join(CLEARED, f), 'utf8')), clearedAt: Number(m[1]) }) } catch {}
+  }
+  return out.sort((a, b) => b.clearedAt - a.clearedAt)
+}
+
+const fate = t => (t.state === 'waiting' ? 'NEVER STARTED' : 'ended without releasing')
+
+/** Live tickets only. */
 function readTickets() {
   return readAllTickets().filter(t => !t.dead)
 }
@@ -300,7 +342,7 @@ const o = args(restArgv)
 if (cmd === 'run') {
   if (!o.rest.length) fail('Give the command after --: heavy-queue.mjs run --chat "<chat>" --kind "<kind>" -- <command>')
   const ticket = newTicket(o, process.pid)
-  await withLockOrFail(async () => writeTicket(ticket))
+  await withLockOrFail(async () => { writeTicket(ticket); clearDead(readAllTickets()) })
   const drop = () => { try { fs.unlinkSync(path.join(TICKETS, ticket.id + '.json')) } catch {} }
   process.on('SIGINT', () => { drop(); process.exit(130) })
   process.on('SIGTERM', () => { drop(); process.exit(143) })
@@ -321,7 +363,9 @@ if (cmd === 'run') {
   if (!pid) fail('Give the running job\'s process id: heavy-queue.mjs claim --chat "<chat>" --kind "<kind>" --pid <pid>')
   if (!alive(pid)) fail(`heavy-queue: no process ${pid} is running; nothing to claim.`)
   const id = await withLockOrFail(async () => {
-    const all = readTickets()
+    const every = readAllTickets()
+    clearDead(every)
+    const all = every.filter(t => !t.dead)
     const same = all.find(t => t.state === 'running' && t.pid === pid)
     if (same) return same.id // already registered: claim is safe to repeat
     const ticket = newTicket(o, pid)
@@ -351,11 +395,17 @@ if (cmd === 'run') {
 } else if (cmd === 'status') {
   const hold = readHold()
   if (hold) console.log(`HOLD since ${hold.at}: ${hold.reason} (no waiting job starts until resume)`)
-  const all = await withLockOrFail(async () => readAllTickets())
+  const all = await withLockOrFail(async () => { const a = readAllTickets(); clearDead(a); return a })
   const outside = await unqueuedRunning()
   const live = all.filter(t => !t.dead)
   console.log(`limit ${LIMIT}; ${live.filter(t => t.state === 'running').length} queued job(s) running, ${outside} heavy job(s) outside the queue`)
-  for (const t of all) console.log(`${(t.dead ? 'dead' : t.state).padEnd(8)} ${t.id}  ${t.kind}  ${t.chat}  ${Math.round((Date.now() - (t.startedAt || t.queuedAt)) / 60000)} min  ${t.cmd.slice(0, 80)}${t.dead ? '  (its process ended; it holds no slot)' : ''}`)
+  for (const t of all) console.log(`${(t.dead ? 'dead' : t.state).padEnd(8)} ${t.id}  ${t.kind}  ${t.chat}  ${Math.round((Date.now() - (t.startedAt || t.queuedAt)) / 60000)} min  ${t.cmd.slice(0, 80)}${t.dead ? '  (its process ended; it holds no slot' + (t.cleared ? '; cleared to history' : '') + ')' : ''}`)
+  const lost = readCleared().filter(t => t.state === 'waiting' && Date.now() - t.clearedAt < 24 * 3600000)
+  if (lost.length) console.log(`${lost.length} job(s) cleared in the last 24 h NEVER STARTED; see: heavy-queue.mjs history`)
+} else if (cmd === 'history') {
+  const list = readCleared().slice(0, Number(o.rest[0]) || 20)
+  if (!list.length) console.log('no cleared tickets')
+  for (const t of list) console.log(`${new Date(t.clearedAt).toLocaleString()}  ${t.id}  ${fate(t)}  ${t.kind}  ${t.chat}  ${t.cmd}`)
 } else if (cmd !== '__imported') {
-  fail('Usage: heavy-queue.mjs run|claim|release|status|hold|resume (see the top of the file)')
+  fail('Usage: heavy-queue.mjs run|claim|release|status|history|hold|resume (see the top of the file)')
 }

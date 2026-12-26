@@ -89,9 +89,10 @@ Claude Code hooks are a separate choice. The fleet view does not need them. The 
 ```
 node tools/heavy-queue.mjs run --chat "<chat title or local_ id>" --kind "next build" -- pnpm --filter web build:test
 node tools/heavy-queue.mjs status
+node tools/heavy-queue.mjs history
 ```
 
-`run` waits for a slot, runs the command, and frees the slot when the command ends. The queue removes nothing it did not create: tickets of ended jobs are skipped, not deleted, and a lock left behind by a crash is reported, not removed. While the fleet server runs, heavy jobs it sees outside the queue also count against the limit, so a chat that skips the queue still holds a slot. The fleet view marks those jobs "not queued".
+`run` waits for a slot, runs the command, and frees the slot when the command ends. Dead tickets clear themselves: `run`, `claim` and `status` move a ticket to the `cleared` folder once its job and its queue process are both proven gone. Nothing is deleted, and a ticket that cannot be proven dead stays. `history [count]` lists cleared tickets, newest first, and `status` warns about jobs cleared in the last 24 hours that never started. A lock left behind by a crash is reported, not removed. While the fleet server runs, heavy jobs it sees outside the queue also count against the limit, so a chat that skips the queue still holds a slot. The fleet view marks those jobs "not queued".
 
 A process counts as a heavy job when its command line matches one of `heavyPatterns`, or when a command a chat started uses more than `heavyCpuPercent` of the whole CPU for two samples in a row.
 

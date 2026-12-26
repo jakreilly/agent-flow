@@ -215,3 +215,105 @@ test('during a hold, run waits even with free slots, and starts after resume', a
   assert.equal(fs.existsSync(marks), true)
   assert.match((await queue(e, ['resume'])).stdout, /not on hold/)
 })
+
+// ─── Dead tickets clear themselves ────────────────────────────────────────────
+function cleared(e) {
+  const dir = path.join(e.HEAVY_QUEUE_DIR, 'cleared')
+  return fs.existsSync(dir) ? fs.readdirSync(dir).map(f => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'))) : []
+}
+
+/** The pid of a process that has just ended. */
+async function endedPid() {
+  const j = job(1)
+  await new Promise(r => j.on('exit', r))
+  return j.pid
+}
+
+const ids = list => list.map(t => t.id).sort()
+
+test('status, run and claim each move a dead ticket to the cleared folder, unchanged', async () => {
+  const live = job(20000)
+  try {
+    for (const args of [
+      ['status'],
+      ['run', '--chat', 'c', '--kind', 'k', '--', process.execPath, '-e', 'process.exit(0)'],
+      ['claim', '--chat', 'c', '--kind', 'k', '--pid', String(live.pid)],
+    ]) {
+      const e = env()
+      const pid = await endedPid()
+      const t = { id: 'gone1', chat: 'a', kind: 'k', cmd: 'x', state: 'running', waiterPid: pid, pid, queuedAt: 1, startedAt: 2 }
+      writeTicketFile(e, t)
+      const r = await queue(e, args)
+      assert.equal(r.code, 0, r.stderr)
+      assert.deepEqual(cleared(e), [t], args[0])
+      assert.equal(tickets(e).some(x => x.id === 'gone1'), false, args[0])
+    }
+  } finally { live.kill() }
+})
+
+test('live tickets are never cleared', async () => {
+  const e = env()
+  const j = job(20000)
+  try {
+    const c = await queue(e, ['claim', '--chat', 'c', '--kind', 'k', '--pid', String(j.pid)])
+    writeTicketFile(e, { id: 'wait1', chat: 'a', kind: 'k', cmd: 'x', state: 'waiting', waiterPid: j.pid, pid: j.pid, queuedAt: 1 })
+    await queue(e, ['status'])
+    assert.deepEqual(ids(tickets(e)), [c.stdout, 'wait1'].sort())
+    assert.equal(cleared(e).length, 0)
+  } finally { j.kill() }
+})
+
+test('a ticket stays while its queue process is alive, even after its job ended', async () => {
+  const e = env()
+  const waiter = job(20000)
+  try {
+    writeTicketFile(e, { id: 'half1', chat: 'a', kind: 'k', cmd: 'x', state: 'running', waiterPid: waiter.pid, pid: await endedPid(), queuedAt: 1, startedAt: 2 })
+    assert.match((await queue(e, ['status'])).stdout, /dead\s+half1/)
+    assert.deepEqual(ids(tickets(e)), ['half1'])
+    assert.equal(cleared(e).length, 0)
+  } finally { waiter.kill() }
+})
+
+test('a dead waiting ticket stays while its job process is alive', async () => {
+  const e = env()
+  const other = job(20000)
+  try {
+    writeTicketFile(e, { id: 'half2', chat: 'a', kind: 'k', cmd: 'x', state: 'waiting', waiterPid: await endedPid(), pid: other.pid, queuedAt: 1 })
+    await queue(e, ['status'])
+    assert.deepEqual(ids(tickets(e)), ['half2'])
+  } finally { other.kill() }
+})
+
+test('a reused pid clears the ticket only when a recorded identity proves it', async () => {
+  const other = job(20000)
+  const e = env({ HEAVY_QUEUE_FAKE_PROCS: JSON.stringify({ [other.pid]: { start: 'new', image: 'msedge' } }) })
+  const t = { chat: 'a', kind: 'k', cmd: 'x', state: 'waiting', waiterPid: other.pid, pid: other.pid, queuedAt: 1 }
+  try {
+    writeTicketFile(e, { ...t, id: 'proven', waiterId: { start: 'old', image: 'node' } })
+    writeTicketFile(e, { ...t, id: 'unsure' }) // no identity recorded: dead, but not proven
+    const s = await queue(e, ['status'])
+    assert.match(s.stdout, /dead\s+proven.*cleared to history/)
+    assert.match(s.stdout, /dead\s+unsure/)
+    assert.deepEqual(ids(cleared(e)), ['proven'])
+    assert.deepEqual(ids(tickets(e)), ['unsure'])
+  } finally { other.kill() }
+})
+
+test('history lists cleared tickets newest first, and status warns about jobs that never started', async () => {
+  const e = env()
+  assert.equal((await queue(e, ['history'])).stdout, 'no cleared tickets')
+  const dir = path.join(e.HEAVY_QUEUE_DIR, 'cleared')
+  fs.mkdirSync(dir, { recursive: true })
+  const put = (at, id, state) => fs.writeFileSync(path.join(dir, `${at}-${id}.json`), JSON.stringify({ id, chat: 'a', kind: 'k', cmd: 'x', state }))
+  const now = Date.now()
+  put(now - 48 * 3600000, 'oldwait', 'waiting') // too old for the warning
+  put(now - 2000, 'ran', 'running')
+  put(now - 1000, 'lost', 'waiting')
+  const lines = (await queue(e, ['history'])).stdout.split('\n')
+  assert.equal(lines.length, 3)
+  assert.match(lines[0], /lost\s+NEVER STARTED/)
+  assert.match(lines[1], /ran\s+ended without releasing/)
+  assert.match(lines[2], /oldwait\s+NEVER STARTED/)
+  assert.equal((await queue(e, ['history', '1'])).stdout.split('\n').length, 1)
+  assert.match((await queue(e, ['status'])).stdout, /^1 job\(s\) cleared in the last 24 h NEVER STARTED/m)
+})
